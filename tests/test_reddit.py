@@ -1,16 +1,18 @@
-"""`rsrc reddit` through rsrc.cli.main with a fake ego-browser runner.
+"""`rsrc reddit` through rsrc.cli.main with a fake `copper` CLI (tests/fake_copper.py).
 
-Fixtures are DOM reads of pages captured through Ego on 2026-11-06 (search "claude code",
-past month; thread t3_1xootop sorted by top, first 12 comments), extracted by reddit_page.js.
+Fixtures are DOM reads of pages captured on 2026-11-06 (search "claude code", past month; thread
+t3_1xootop sorted by top, first 12 comments), extracted by reddit_page.js.
 """
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from rsrc import cli, proc
+from fake_copper import FakeCopper, Later
+from rsrc import checks, cli, copper
 from rsrc.channels import reddit
 from rsrc.envelope import ITEM_KEYS
 
@@ -19,7 +21,7 @@ SEARCH = json.loads((FIXTURES / "reddit_search.json").read_text(encoding="utf-8"
 THREAD = json.loads((FIXTURES / "reddit_thread.json").read_text(encoding="utf-8"))
 READ_STATES = json.loads((FIXTURES / "reddit_read_states.json").read_text(encoding="utf-8"))
 COMMENT_READ = json.loads((FIXTURES / "reddit_comment_read.json").read_text(encoding="utf-8"))
-# A live Ego page for a gallery post with a list, a table and a comment image (Nov 26 2026),
+# A live page for a gallery post with a list, a table and a comment image (Nov 26 2026),
 # as the page script printed it: each body's HTML and the gallery's images.
 THREAD_HTML = json.loads((FIXTURES / "reddit_thread_html.json").read_text(encoding="utf-8"))
 BLOCK_TEXT = ("You've been blocked by network security. If you think you've been blocked by mistake, "
@@ -32,36 +34,61 @@ def page(**fields) -> dict:
     return {**base, **fields}
 
 
-def printed(result: dict, before: str = "", ensure_ascii: bool = True) -> proc.Result:
-    """ego-browser prints the script's console output on stderr. `ensure_ascii=False` mimics
-    JSON.stringify, which leaves non-ASCII characters (including U+2028) raw."""
-    return proc.Result(0, "", before + reddit.MARKER + json.dumps(result, ensure_ascii=ensure_ascii) + "\n")
+def printed(result: dict) -> dict:
+    """What `loadPage` returns for a page: the page's JSON (kept as a function for readability)."""
+    return json.loads(json.dumps(result))
 
 
-class FakeEgo:
-    def __init__(self, *responses):
-        self.responses = list(responses)
-        self.calls: list[tuple[list[str], float]] = []
+def is_wall(state: dict) -> bool:
+    """previewThread's rule for a page that stops the whole batch."""
+    text = ((state.get("title") or "") + "\n" + (state.get("page_text") or "")).lower()
+    markers = [*checks.BLOCK_MARKERS, *reddit.RATE_MARKERS]
+    return bool(state.get("status") in (401, 403, 429) or state.get("login_wall") or state.get("community_gate")
+                or (not state.get("post") and any(m in text for m in markers)))
 
-    def __call__(self, argv, timeout, **kwargs):
-        self.calls.append((argv, timeout))
-        response = self.responses.pop(0)
+
+class Batch:
+    """The threads of one `--with-comments` batch, one per tab in order. None never finishes
+    (still loading when another thread stopped the batch); an Exception is thrown by the page."""
+
+    def __init__(self, *pages):
+        self.pages = list(pages)
+
+
+class FakePages(FakeCopper):
+    """Copper whose Reddit tabs answer in order: each loadPage takes the next response; a batch
+    takes the next Batch and answers one thread per tab."""
+
+    def __init__(self, *responses, **options):
+        self.queue = list(responses)
+        self.batch = None
+        super().__init__(self.answer, **options)
+
+    def answer(self, tab, function, arg):
+        if function.rstrip().endswith("return await previewThread(INPUT);\n}"):
+            if self.batch is None:
+                self.batch = iter(self.queue.pop(0).pages)
+            page = next(self.batch)
+            if page is None:
+                return Later(None, polls=None)
+            if isinstance(page, Exception):
+                raise page
+            return {"page": page, "wall": is_wall(page)}
+        assert function.rstrip().endswith("return await loadPage(INPUT);\n}")
+        response = self.queue.pop(0)
         if isinstance(response, Exception):
             raise response
         return response
 
-    def input(self, n=0) -> dict:
-        """The INPUT object the generated script carries."""
-        script = self.calls[n][0][3]
-        first, _, _ = script.partition("\n")
-        assert first.startswith("const INPUT = ") and first.endswith(";")
-        return json.loads(first[len("const INPUT = "):-1])
+    @property
+    def loads(self) -> int:
+        """Page functions run: one per thread page, search page or batch tab."""
+        return len(self.inputs())
 
 
 @pytest.fixture
 def rsrc(monkeypatch, capsys):
     monkeypatch.setattr(cli, "CHANNELS", [reddit])
-    monkeypatch.setattr(reddit, "which", lambda name: name)
 
     def run(argv, fake, redirect=None):
         ctx = cli.Context(environ={}, runner=fake, redirect=redirect, sleep=lambda s: None)
@@ -76,16 +103,17 @@ def rsrc(monkeypatch, capsys):
 # search
 
 def test_search_maps_each_result(rsrc):
-    fake = FakeEgo(printed(SEARCH))
+    fake = FakePages(printed(SEARCH))
     code, out = rsrc(["search", "claude code"], fake)
 
     assert code == 0 and out["ok"] and out["error"] is None
-    assert (out["channel"], out["action"], out["backend"]) == ("reddit", "search", "ego-browser")
+    assert (out["channel"], out["action"], out["backend"]) == ("reddit", "search", "copper")
     assert out["input"] == {"query": "claude code", "subreddit": None, "time": "month", "sort": "relevance",
                             "limit": 25}
-    [(argv, timeout)] = fake.calls
-    assert argv[:3] == ["ego-browser", "nodejs", "-e"] and timeout == reddit.TIMEOUT
+    [tab] = fake.tabs
+    assert tab.closed and fake.commands() == ["open", "eval", "eval", "eval", "close"]
     sent = fake.input()
+    assert tab.url == sent["url"]
     assert sent["action"] == "search" and sent["limit"] == 25
     assert sent["url"] == "https://www.reddit.com/search/?q=claude+code&type=posts&t=month&sort=relevance"
 
@@ -100,45 +128,45 @@ def test_search_maps_each_result(rsrc):
     assert second["text"] == "I recently switched from Codex to Claude Code, and I am blown away."
     assert second["engagement"] == {"score": 1028, "comments": 382}
     assert second["source"] == "reddit" and second["raw"]["context"]["subreddit"]["name"] == "codex"
-    assert out["meta"]["attempts"] == [{"backend": "ego-browser", "outcome": "ok", "requests": 1,
+    assert out["meta"]["attempts"] == [{"backend": "copper", "outcome": "ok", "requests": 1,
                                         "ms": out["meta"]["attempts"][0]["ms"]}]
     assert out["meta"]["notes"] == ["7 of --limit 25: Reddit loaded no more results"]
 
 
 def test_search_limit_cuts_results_without_a_note(rsrc):
-    code, out = rsrc(["search", "claude code", "--limit", "3"], FakeEgo(printed(SEARCH)))
+    code, out = rsrc(["search", "claude code", "--limit", "3"], FakePages(printed(SEARCH)))
     assert code == 0 and [i["id"] for i in out["items"]] == ["t3_1xootop", "t3_1xlwzs3", "t3_1xnnqkg"]
     assert out["meta"]["notes"] == []
 
 
 def test_search_drops_duplicate_posts_loaded_twice(rsrc):
     doubled = {**SEARCH, "posts": SEARCH["posts"] + SEARCH["posts"][:2]}
-    code, out = rsrc(["search", "claude code"], FakeEgo(printed(doubled)))
+    code, out = rsrc(["search", "claude code"], FakePages(printed(doubled)))
     assert len(out["items"]) == 7 and len({i["id"] for i in out["items"]}) == 7
 
 
 @pytest.mark.parametrize("given", ["r/ClaudeCode", "/r/ClaudeCode/", "ClaudeCode"])
 def test_search_one_subreddit(rsrc, given):
-    fake = FakeEgo(printed(SEARCH))
+    fake = FakePages(printed(SEARCH))
     rsrc(["search", "codex", "--subreddit", given, "--time", "week", "--sort", "top"], fake)
     assert fake.input()["url"] == ("https://www.reddit.com/r/ClaudeCode/search/"
                                    "?q=codex&type=posts&t=week&sort=top&restrict_sr=1")
 
 
 def test_note_says_when_scrolling_hit_its_cap(rsrc):
-    code, out = rsrc(["search", "q", "--limit", "100"], FakeEgo(printed({**SEARCH, "loads": 1 + reddit.MAX_SCROLLS})))
+    code, out = rsrc(["search", "q", "--limit", "100"], FakePages(printed({**SEARCH, "loads": 1 + reddit.MAX_SCROLLS})))
     assert out["meta"]["notes"] == [f"7 of --limit 100: stopped after {reddit.MAX_SCROLLS} scrolls"]
 
 
 def test_query_reaches_the_script_as_json_not_code(rsrc):
-    query = 'x"; await task.finish(); //\n</script>`${1}`'
-    fake = FakeEgo(printed(SEARCH))
+    query = 'x"; window.close(); //\n</script>`${1}` /*rsrc:end*/'
+    fake = FakePages(printed(SEARCH))
     rsrc(["search", query], fake)
     assert parse_qs(urlsplit(fake.input()["url"]).query)["q"] == [query]
 
 
 def test_empty_search_page_is_no_results(rsrc):
-    fake = FakeEgo(printed(page(search_page=True, title="zzqx - Reddit Search!")))
+    fake = FakePages(printed(page(search_page=True, title="zzqx - Reddit Search!")))
     code, out = rsrc(["search", "zzqx"], fake)
     assert code == 66 and out["ok"] and out["items"] == []
     assert out["meta"]["attempts"][0]["outcome"] == "no_results"
@@ -150,31 +178,31 @@ def test_empty_search_page_is_no_results(rsrc):
     ({"title": "Reddit - Dive into anything", "page_text": "Home Popular"}, "upstream_error"),
 ])
 def test_search_page_without_results_is_classified(rsrc, fields, code_):
-    code, out = rsrc(["search", "claude code"], FakeEgo(printed(page(**fields))))
+    code, out = rsrc(["search", "claude code"], FakePages(printed(page(**fields))))
     assert code == 1 and not out["ok"] and out["error"]["code"] == code_ and out["items"] == []
     assert out["meta"]["attempts"][0]["outcome"] == code_
 
 
 def test_unrecognized_page_says_markup_may_have_changed(rsrc):
-    code, out = rsrc(["search", "q"], FakeEgo(printed(page(title="Something else"))))
+    code, out = rsrc(["search", "q"], FakePages(printed(page(title="Something else"))))
     assert "markup may have changed" in out["error"]["message"]
 
 
 def test_block_phrase_inside_real_results_is_kept(rsrc):
     posts = [dict(SEARCH["posts"][0], snippet="access denied when I log in to continue")]
-    code, out = rsrc(["search", "q"], FakeEgo(printed(page(search_page=True, posts=posts))))
+    code, out = rsrc(["search", "q"], FakePages(printed(page(search_page=True, posts=posts))))
     assert code == 0 and out["items"][0]["text"] == "access denied when I log in to continue"
 
 
 def test_results_without_post_ids_fail_loudly(rsrc):
     posts = [{"context": {}, "snippet": None, "href": None, "ts": None, "counts": []}] * 3
-    code, out = rsrc(["search", "q"], FakeEgo(printed(page(search_page=True, posts=posts))))
+    code, out = rsrc(["search", "q"], FakePages(printed(page(search_page=True, posts=posts))))
     assert code == 1 and out["error"]["code"] == "upstream_error" and "markup may have changed" in out["error"]["message"]
 
 
 def test_one_unreadable_result_is_dropped_and_the_rest_kept(rsrc):
     posts = [{"context": {}, "counts": []}, *SEARCH["posts"][:2]]
-    code, out = rsrc(["search", "q"], FakeEgo(printed(page(search_page=True, posts=posts))))
+    code, out = rsrc(["search", "q"], FakePages(printed(page(search_page=True, posts=posts))))
     assert code == 0 and [i["id"] for i in out["items"]] == ["t3_1xootop", "t3_1xlwzs3"]
 
 
@@ -186,15 +214,15 @@ def test_one_unreadable_result_is_dropped_and_the_rest_kept(rsrc):
     ["search", "q", "--time", "decade"],
 ])
 def test_search_usage_errors_make_no_call(rsrc, argv):
-    fake = FakeEgo()
+    fake = FakePages()
     code, out = rsrc(argv, fake)
-    assert code == 2 and out["error"]["code"] == "usage" and fake.calls == []
+    assert code == 2 and out["error"]["code"] == "usage" and fake.tabs == []
 
 
 # read
 
 def test_read_returns_post_then_comments(rsrc):
-    fake = FakeEgo(printed(THREAD))
+    fake = FakePages(printed(THREAD))
     code, out = rsrc(["read", "https://www.reddit.com/r/claude/comments/1xootop/i_thought/"], fake)
 
     assert code == 0 and out["ok"] and out["action"] == "read"
@@ -221,17 +249,17 @@ def test_read_returns_post_then_comments(rsrc):
 
 
 def test_read_never_asks_the_page_for_viewer_fields(rsrc):
-    fake = FakeEgo(printed(THREAD))
+    fake = FakePages(printed(THREAD))
     rsrc(["read", "1xootop"], fake)
     asked = fake.input()["attrs"]
     assert not {"user-id", "user-logged-in"} & set(asked["post"] + asked["comment"])
 
 
 def test_read_comment_limit(rsrc):
-    code, out = rsrc(["read", "1xootop", "--comments", "3"], FakeEgo(printed(THREAD)))
+    code, out = rsrc(["read", "1xootop", "--comments", "3"], FakePages(printed(THREAD)))
     assert [i["id"] for i in out["items"]] == ["t3_1xootop"] + [c["attrs"]["thingid"] for c in THREAD["comments"][:3]]
     code, out = rsrc(["read", "https://www.reddit.com/comments/1xootop.json", "--comments", "0"],
-                      FakeEgo(printed(THREAD)))
+                      FakePages(printed(THREAD)))
     assert [i["id"] for i in out["items"]] == ["t3_1xootop"]
 
 
@@ -241,7 +269,7 @@ def test_read_comment_limit(rsrc):
 ])
 @pytest.mark.parametrize("limit, context", [(0, []), (10, ["t1_lpjwaxi"])])
 def test_read_focuses_on_comment_and_context(rsrc, suffix, limit, context):
-    fake = FakeEgo(printed(COMMENT_READ["focused"]))
+    fake = FakePages(printed(COMMENT_READ["focused"]))
     url = "https://www.reddit.com/r/DrewGooden/comments/1fs5dql/" + suffix
     code, out = rsrc(["read", url, "--comments", str(limit)], fake)
     assert code == 0
@@ -251,14 +279,14 @@ def test_read_focuses_on_comment_and_context(rsrc, suffix, limit, context):
     assert target["url"] == COMMENT_READ["focused"]["url"].split("?")[0]
     assert out["input"]["comment_id"] == "lq6bsnz"
     assert out["meta"]["notes"] == ["Focused on comment t1_lq6bsnz."]
-    assert len(fake.calls) == out["meta"]["attempts"][0]["requests"] == 1
+    assert fake.loads == out["meta"]["attempts"][0]["requests"] == 1
     assert fake.input()["url"] == "https://www.reddit.com/comments/1fs5dql/comment/lq6bsnz/?sort=top"
 
 
 def test_focused_read_keeps_nested_replies_in_page_order(rsrc):
     fixture = COMMENT_READ["focused"]
     url = "https://www.reddit.com" + fixture["comments"][2]["attrs"]["permalink"]
-    code, out = rsrc(["read", url, "--comments", "3"], FakeEgo(printed({**fixture, "url": url})))
+    code, out = rsrc(["read", url, "--comments", "3"], FakePages(printed({**fixture, "url": url})))
     assert code == 0
     assert [item["id"] for item in out["items"]] == ["t3_1fs5dql", "t1_lphy20c", "t1_lq6du1s", "t1_lu4fjfn"]
 
@@ -281,7 +309,7 @@ def test_focused_read_reports_missing_or_crossed_comments(rsrc, state, comment_i
         fixture = {**fixture, "comments": [ancestor, linked, *rest]}
     post_id = "1641krf" if state == "wrong-confirm" else "1fs5dql"
     url = f"https://www.reddit.com/comments/{post_id}/comment/{comment_id}/"
-    code, out = rsrc(["read", url], FakeEgo(printed(fixture)))
+    code, out = rsrc(["read", url], FakePages(printed(fixture)))
     assert code == 1 and out["error"]["code"] == expected
     # A verified post stays readable when only its linked comment fails.
     assert [item["id"] for item in out["items"]] == ([] if expected == "url_mismatch" else ["t3_1fs5dql"])
@@ -294,12 +322,12 @@ def test_focused_read_times_out_when_the_comment_section_rendered_without_the_co
     fixture = COMMENT_READ["focused"]
     others = [c for c in fixture["comments"] if c["attrs"]["thingid"] != "t1_lq6bsnz"]
     url = "https://www.reddit.com/comments/1fs5dql/comment/lq6bsnz/"
-    code, out = rsrc(["read", url], FakeEgo(printed({**fixture, "comments": others, "comment_tree": True})))
+    code, out = rsrc(["read", url], FakePages(printed({**fixture, "comments": others, "comment_tree": True})))
     assert code == 1 and out["error"]["code"] == "timeout" and "t1_lq6bsnz" in out["error"]["message"]
     assert [item["id"] for item in out["items"]] == ["t3_1fs5dql"]
     assert out["meta"]["attempts"][-1]["outcome"] == "timeout"
 
-    code, out = rsrc(["read", url], FakeEgo(printed({**COMMENT_READ["missing"], "comment_tree": False})))
+    code, out = rsrc(["read", url], FakePages(printed({**COMMENT_READ["missing"], "comment_tree": False})))
     assert code == 1 and out["error"]["code"] == "not_found"
 
 
@@ -308,7 +336,7 @@ def test_focused_read_skips_context_comments_without_a_readable_body(rsrc, body)
     fixture = COMMENT_READ["focused"]
     ancestor, linked, *rest = fixture["comments"]
     url = "https://www.reddit.com/comments/1fs5dql/comment/lq6bsnz/"
-    code, out = rsrc(["read", url], FakeEgo(printed({**fixture, "comments": [{**ancestor, "text": body}, linked, *rest]})))
+    code, out = rsrc(["read", url], FakePages(printed({**fixture, "comments": [{**ancestor, "text": body}, linked, *rest]})))
     assert code == 0 and [item["id"] for item in out["items"]] == ["t3_1fs5dql", "t1_lq6bsnz"]
 
 
@@ -317,7 +345,7 @@ def test_focused_read_does_not_call_a_comment_without_a_post_id_another_posts(rs
     ancestor, linked, *rest = fixture["comments"]
     attrs = {key: value for key, value in linked["attrs"].items() if key != "postid"}
     url = "https://www.reddit.com/comments/1fs5dql/comment/lq6bsnz/"
-    code, out = rsrc(["read", url], FakeEgo(printed({**fixture, "comments": [ancestor, {**linked, "attrs": attrs}, *rest]})))
+    code, out = rsrc(["read", url], FakePages(printed({**fixture, "comments": [ancestor, {**linked, "attrs": attrs}, *rest]})))
     assert code == 1 and out["error"]["code"] == "upstream_error" and "t1_lq6bsnz" in out["error"]["message"]
     assert [item["id"] for item in out["items"]] == ["t3_1fs5dql"]
 
@@ -334,15 +362,15 @@ def test_post_urls_keep_feed_suffixes_and_reject_non_ascii_ids(url, target):
 
 
 def test_read_rejects_an_invalid_comment_id_without_loading_the_thread(rsrc):
-    fake = FakeEgo(printed(COMMENT_READ["focused"]))
+    fake = FakePages(printed(COMMENT_READ["focused"]))
     code, out = rsrc(["read", "https://www.reddit.com/comments/1fs5dql/comment/lq6!bsnz/"], fake)
-    assert code == 2 and out["error"]["code"] == "usage" and not fake.calls
+    assert code == 2 and out["error"]["code"] == "usage" and not fake.tabs
 
 
 def test_line_separator_characters_in_comments_survive(rsrc):
-    """JSON.stringify leaves U+2028/U+2029/U+0085 raw; they must not cut the result line."""
+    """JSON.stringify leaves U+2028/U+2029/U+0085 raw; they must survive the trip through Copper."""
     comment = {"attrs": dict(THREAD["comments"][0]["attrs"]), "text": "one\u2028two\u2029three\u0085four"}
-    code, out = rsrc(["read", "1xootop"], FakeEgo(printed({**THREAD, "comments": [comment]}, ensure_ascii=False)))
+    code, out = rsrc(["read", "1xootop"], FakePages(printed({**THREAD, "comments": [comment]})))
     assert code == 0 and out["items"][1]["text"] == "one\u2028two\u2029three\u0085four"
 
 
@@ -358,7 +386,7 @@ def test_line_separator_characters_in_comments_survive(rsrc):
     "1XOOTOP",
 ])
 def test_read_accepts_post_references(rsrc, ref):
-    fake = FakeEgo(printed(THREAD))
+    fake = FakePages(printed(THREAD))
     code, out = rsrc(["read", ref], fake)
     assert code == 0 and fake.input()["url"] == "https://www.reddit.com/comments/1xootop/?sort=top"
 
@@ -368,10 +396,10 @@ def test_read_accepts_post_references(rsrc, ref):
     ("not an id!", "not a Reddit post"),
 ])
 def test_read_rejects_other_references_before_any_call(rsrc, ref, phrase):
-    fake = FakeEgo()
+    fake = FakePages()
     code, out = rsrc(["read", ref], fake)
     assert code == 2 and out["error"]["code"] == "usage" and phrase in out["error"]["message"]
-    assert fake.calls == []
+    assert fake.tabs == []
 
 
 class FakeRedirect:
@@ -395,7 +423,7 @@ SHARED = "https://www.reddit.com/r/claude/comments/1xootop/i_thought/?share_id=a
                                   "https://reddit.com/r/claude/s/AbCdEf123/",
                                   "http://old.reddit.com/r/claude/s/AbCdEf123?utm_medium=web"])
 def test_read_follows_a_share_link_to_its_post(rsrc, link):
-    fake, redirect = FakeEgo(printed(THREAD)), FakeRedirect(301, SHARED)
+    fake, redirect = FakePages(printed(THREAD)), FakeRedirect(301, SHARED)
     code, out = rsrc(["read", link, "--sort", "new"], fake, redirect)
     assert code == 0 and out["items"][0]["id"] == "t3_1xootop" and len(out["items"]) == 13
     assert out["input"]["post"] == link
@@ -403,12 +431,12 @@ def test_read_follows_a_share_link_to_its_post(rsrc, link):
         ("GET", "https://www.reddit.com/r/claude/s/AbCdEf123")]
     assert fake.input()["url"] == "https://www.reddit.com/comments/1xootop/?sort=new"
     assert [(a["backend"], a["outcome"], a["requests"]) for a in out["meta"]["attempts"]] == [
-        ("reddit-redirect", "ok", 1), ("ego-browser", "ok", 1)]
+        ("reddit-redirect", "ok", 1), ("copper", "ok", 1)]
 
 
 def test_share_link_request_carries_no_cookie(rsrc):
     redirect = FakeRedirect(301, SHARED)
-    rsrc(["read", "https://www.reddit.com/r/claude/s/AbCdEf123"], FakeEgo(printed(THREAD)), redirect)
+    rsrc(["read", "https://www.reddit.com/r/claude/s/AbCdEf123"], FakePages(printed(THREAD)), redirect)
     [(_, _, headers)] = redirect.calls
     assert [k.lower() for k in headers] == ["user-agent"]
 
@@ -419,43 +447,43 @@ def test_share_link_request_carries_no_cookie(rsrc):
     (301, "https://www.reddit.com/r/claude/"),               # redirects, but not to a post
     (200, SHARED),                                           # a Location on a non-redirect is not trusted
 ])
-def test_share_link_that_leads_to_no_post_fails_before_ego(rsrc, status, location):
-    fake = FakeEgo()
+def test_share_link_that_leads_to_no_post_fails_before_copper(rsrc, status, location):
+    fake = FakePages()
     code, out = rsrc(["read", "https://www.reddit.com/r/claude/s/AbCdEf123"], fake, FakeRedirect(status, location))
-    assert code == 1 and out["error"]["code"] == "upstream_error" and fake.calls == []
+    assert code == 1 and out["error"]["code"] == "upstream_error" and fake.tabs == []
     assert f"HTTP {status}" in out["error"]["message"] and "/comments/ URL" in out["error"]["message"]
     assert [(a["backend"], a["outcome"]) for a in out["meta"]["attempts"]] == [("reddit-redirect", "upstream_error")]
 
 
 def test_share_link_redirect_may_be_relative(rsrc):
-    fake, redirect = FakeEgo(printed(THREAD)), FakeRedirect(302, "/r/claude/comments/1xootop/i_thought/")
+    fake, redirect = FakePages(printed(THREAD)), FakeRedirect(302, "/r/claude/comments/1xootop/i_thought/")
     code, out = rsrc(["read", "https://www.reddit.com/r/claude/s/AbCdEf123"], fake, redirect)
     assert code == 0 and fake.input()["url"] == "https://www.reddit.com/comments/1xootop/?sort=top"
 
 
 @pytest.mark.parametrize("status, code_", [(429, "rate_limited"), (404, "not_found")])
 def test_share_link_rate_limit_and_missing_link_have_their_own_codes(rsrc, status, code_):
-    fake = FakeEgo()
+    fake = FakePages()
     code, out = rsrc(["read", "https://www.reddit.com/r/claude/s/AbCdEf123"], fake, FakeRedirect(status))
-    assert code == 1 and out["error"]["code"] == code_ and fake.calls == []
+    assert code == 1 and out["error"]["code"] == code_ and fake.tabs == []
     assert "browser" not in out["error"]["message"]  # nothing sends the agent on to another Reddit request
     assert [(a["backend"], a["outcome"]) for a in out["meta"]["attempts"]] == [("reddit-redirect", code_)]
 
 
 def test_share_link_without_a_response_is_a_network_error(rsrc):
-    fake = FakeEgo()
+    fake = FakePages()
     code, out = rsrc(["read", "https://www.reddit.com/r/claude/s/AbCdEf123"], fake, FakeRedirect(OSError("down")))
-    assert code == 1 and out["error"]["code"] == "network_error" and fake.calls == []
+    assert code == 1 and out["error"]["code"] == "network_error" and fake.tabs == []
 
 
 def test_share_link_to_another_post_than_the_page_shows_is_rejected(rsrc):
     redirect = FakeRedirect(301, "https://www.reddit.com/r/claude/comments/abc123/other/")
-    code, out = rsrc(["read", "https://www.reddit.com/r/claude/s/AbCdEf123"], FakeEgo(printed(THREAD)), redirect)
+    code, out = rsrc(["read", "https://www.reddit.com/r/claude/s/AbCdEf123"], FakePages(printed(THREAD)), redirect)
     assert code == 1 and out["error"]["code"] == "url_mismatch"
 
 
 def test_read_rejects_a_different_post(rsrc):
-    code, out = rsrc(["read", "abc123"], FakeEgo(printed(THREAD)))
+    code, out = rsrc(["read", "abc123"], FakePages(printed(THREAD)))
     assert code == 1 and out["error"]["code"] == "url_mismatch" and out["items"] == []
     assert out["meta"]["rejected"] == [{"url": "https://www.reddit.com" + THREAD["post"]["attrs"]["permalink"],
                                         "reason": "url_mismatch"}]
@@ -469,7 +497,7 @@ def test_read_rejects_a_different_post(rsrc):
     ({"title": "Reddit", "page_text": "Home"}, "upstream_error"),
 ])
 def test_read_page_without_post_is_classified(rsrc, fields, code_):
-    code, out = rsrc(["read", "1xootop"], FakeEgo(printed(page(**fields))))
+    code, out = rsrc(["read", "1xootop"], FakePages(printed(page(**fields))))
     assert code == 1 and out["error"]["code"] == code_ and out["items"] == []
 
 
@@ -480,68 +508,102 @@ def test_read_page_without_post_is_classified(rsrc, fields, code_):
     ("missing", "not_found", "no such post"),
 ])
 def test_recorded_thread_walls(rsrc, state, code_, message):
-    code, out = rsrc(["read", "ib3lzb"], FakeEgo(printed(page(**READ_STATES[state]))))
+    code, out = rsrc(["read", "ib3lzb"], FakePages(printed(page(**READ_STATES[state]))))
     assert code == 1 and not out["ok"] and out["items"] == []
     assert out["error"]["code"] == code_ and message in out["error"]["message"]
 
 
 def test_recorded_network_block_keeps_its_diagnosis(rsrc):
     html = (FIXTURES / "block_reddit.html").read_text(encoding="utf-8")
-    code, out = rsrc(["read", "ib3lzb"], FakeEgo(printed(page(page_text=html))))
+    code, out = rsrc(["read", "ib3lzb"], FakePages(printed(page(page_text=html))))
     assert code == 1 and not out["ok"] and out["error"]["code"] == "blocked"
 
 
 def test_removed_post_keeps_the_visible_record_and_removal_notice(rsrc):
-    code, out = rsrc(["read", "ib3lzb"], FakeEgo(printed(page(**READ_STATES["removed"]))))
+    code, out = rsrc(["read", "ib3lzb"], FakePages(printed(page(**READ_STATES["removed"]))))
     assert code == 0 and out["items"][0]["id"] == "t3_ib3lzb"
     assert out["items"][0]["text"] is None
     assert out["meta"]["notes"] == ["Sorry, this post has been removed by the moderators of r/science."]
 
 
-# ego-browser failures
+# Copper failures
 
-@pytest.mark.parametrize("response, code_, exit_", [
-    (proc.Missing("ego-browser not found"), "config", 2),
-    (proc.Timeout("slow"), "timeout", 1),
-    (proc.Result(1, "", "Error: EGO_TASK_SPACE_NAME_IN_USE something\n"), "upstream_error", 1),
-    (proc.Result(0, "hello\n", ""), "upstream_error", 1),
-    (proc.Result(0, reddit.MARKER + "{not json\n", ""), "upstream_error", 1),
+@pytest.mark.parametrize("fake, code_, exit_", [
+    (FakePages(missing=True), "config", 2),
+    (FakePages(not_arrived=10_000), "timeout", 1),
+    (FakePages(RuntimeError("readSearch is not a function")), "upstream_error", 1),
+    (FakePages(None), "upstream_error", 1),
+    (FakePages(TimeoutError("navigation timed out")), "timeout", 1),
 ])
-def test_ego_failures(rsrc, response, code_, exit_):
-    code, out = rsrc(["search", "q"], FakeEgo(response))
+def test_copper_failures(rsrc, fake, code_, exit_):
+    code, out = rsrc(["search", "q"], fake)
     assert code == exit_ and out["error"]["code"] == code_
-    assert out["meta"]["attempts"][0]["outcome"] == code_ and out["meta"]["attempts"][0]["backend"] == "ego-browser"
+    assert out["meta"]["attempts"][0]["outcome"] == code_ and out["meta"]["attempts"][0]["backend"] == "copper"
+    assert fake.all_closed()
 
 
-def test_nonzero_exit_reports_stderr_tail(rsrc):
-    code, out = rsrc(["read", "1xootop"], FakeEgo(proc.Result(1, "", "Error: EGO_PAGE_UNRESPONSIVE on p1\n")))
-    assert "EGO_PAGE_UNRESPONSIVE" in out["error"]["message"]
+def test_a_page_script_error_names_its_message(rsrc):
+    code, out = rsrc(["read", "1xootop"], FakePages(RuntimeError("shreddit-post vanished")))
+    assert "shreddit-post vanished" in out["error"]["message"]
 
 
-def test_notice_lines_before_the_result_are_ignored(rsrc):
-    code, out = rsrc(["search", "q"], FakeEgo(printed(SEARCH, before="[ego-browser:notice] update available\n")))
-    assert code == 0 and len(out["items"]) == 7
+def test_missing_copper_names_the_fix(rsrc):
+    code, out = rsrc(["read", "1xootop", "--backend", "copper"], FakePages(missing=True))
+    assert code == 2 and out["error"] == {"code": "config", "message": copper.MISSING}
+
+
+def test_read_without_copper_uses_the_archive(rsrc, monkeypatch):
+    monkeypatch.setattr(reddit.reddit_archive, "read", lambda ctx, input_, post_id: {"archive": post_id})
+    fake = FakePages(health=False)
+    ctx = cli.Context(environ={}, runner=fake, sleep=lambda s: None)
+    out = reddit.run_read(SimpleNamespace(post="1xootop", sort="top", comments=5, backend=None), ctx)
+    assert out == {"archive": "1xootop"} and fake.commands() == ["health"]
 
 
 def test_requests_count_page_loads(rsrc):
-    code, out = rsrc(["search", "q"], FakeEgo(printed({**SEARCH, "loads": 3})))
+    code, out = rsrc(["search", "q"], FakePages(printed({**SEARCH, "loads": 3})))
     assert out["meta"]["attempts"][0]["requests"] == 3
 
 
-def test_each_run_gets_its_own_task_space(rsrc):
-    fake = FakeEgo(printed(SEARCH), printed(SEARCH))
+def test_each_run_opens_and_closes_its_own_tab(rsrc):
+    fake = FakePages(printed(SEARCH), printed(SEARCH))
     rsrc(["search", "q"], fake)
     rsrc(["search", "q"], fake)
-    first, second = fake.input(0)["space"], fake.input(1)["space"]
-    assert first.startswith("rsrc reddit ") and first != second
+    assert len(fake.tabs) == 2 and fake.tabs[0].id != fake.tabs[1].id and fake.all_closed()
 
 
-def test_a_killed_batch_finishes_its_own_space(rsrc):
-    fake = FakeEgo(printed(SEARCH), proc.Timeout("slow"), proc.Result(0, "", ""))
-    code, out = rsrc(["search", "q", "--with-comments", "1"], fake)
-    assert out["error"]["code"] == "timeout"
-    assert fake.input(2) == {"space": fake.input(1)["space"]}
-    assert fake.calls[2][0][3].endswith(reddit.CLEANUP.read_text(encoding="utf-8"))
+def test_a_batch_that_never_finishes_times_out_and_closes_every_tab(rsrc):
+    fake = FakePages(printed(SEARCH), Batch(None, None))
+    code, out = rsrc(["search", "q", "--with-comments", "2"], fake)
+    assert code == 1 and out["error"]["code"] == "timeout"
+    assert len(fake.tabs) == 3 and fake.all_closed()
+    assert [f["code"] for f in out["meta"]["failed"]] == ["timeout", "timeout"]
+
+
+def test_an_interrupted_batch_closes_every_tab(rsrc):
+    class Interrupting(FakePages):
+        def __call__(self, argv, timeout, **kwargs):
+            if len(self.tabs) == 3 and 'return "__gone"' in argv[-1]:
+                raise KeyboardInterrupt
+            return super().__call__(argv, timeout, **kwargs)
+
+    fake = Interrupting(printed(SEARCH), Batch(None, None))
+    with pytest.raises(KeyboardInterrupt):
+        rsrc(["search", "q", "--with-comments", "2"], fake)
+    assert len(fake.tabs) == 3 and fake.all_closed()
+
+
+def test_a_tab_that_vanishes_mid_batch_fails_the_batch_and_closes_the_rest(rsrc):
+    class Vanishing(FakePages):
+        def __call__(self, argv, timeout, **kwargs):
+            if len(self.tabs) == 3 and 'return "__gone"' in argv[-1]:
+                self.tabs[1].closed = True
+            return super().__call__(argv, timeout, **kwargs)
+
+    fake = Vanishing(printed(SEARCH), Batch(None, None))
+    code, out = rsrc(["search", "q", "--with-comments", "2"], fake)
+    assert code == 1 and "is gone" in out["error"]["message"]
+    assert fake.all_closed()
 
 
 def best_thread(post_id=THREAD["post"]["attrs"]["id"]):
@@ -552,23 +614,22 @@ def best_thread(post_id=THREAD["post"]["attrs"]["id"]):
 
 
 def batch_pages(*pages):
-    rows = [{"page": p, "ms": 1} if p is not None else {"cancelled": True} for p in pages]
-    return printed({"rows": rows, "loads": len(rows)})
+    return Batch(*pages)
 
 
 @pytest.mark.parametrize("n", [0, -1, 6])
 def test_comment_thread_limit_fails_before_search(rsrc, n):
-    fake = FakeEgo()
+    fake = FakePages()
     code, out = rsrc(["search", "test", "--with-comments", str(n)], fake)
-    assert code == 2 and not fake.calls
+    assert code == 2 and not fake.tabs
 
 
 def test_search_groups_best_comments_and_keeps_other_threads_on_failure(rsrc):
     first, second, third = [r["context"]["post"]["id"] for r in SEARCH["posts"][:3]]
-    fake = FakeEgo(printed(SEARCH), batch_pages(best_thread(), page(**READ_STATES["missing"]), best_thread(third)))
+    fake = FakePages(printed(SEARCH), batch_pages(best_thread(), page(**READ_STATES["missing"]), best_thread(third)))
     code, out = rsrc(["search", "q", "--with-comments"], fake)
-    assert code == 0 and out["error"] is None and len(fake.calls) == 2
-    assert fake.input(1)["urls"][0].endswith("?sort=confidence")
+    assert code == 0 and out["error"] is None and len(fake.tabs) == 4 and fake.all_closed()
+    assert fake.input(1)["urls"][0].endswith("?sort=confidence") and fake.tabs[1].url == fake.input(1)["urls"][0]
     posts = [i for i in out["items"] if i["raw"]["kind"] == "post"]
     assert len(posts) == 7 and [i["id"] for i in posts[:3]] == [first, second, third]
     assert out["meta"]["failed"] == [{"input": posts[1]["url"], "code": "not_found",
@@ -583,9 +644,9 @@ def test_search_groups_best_comments_and_keeps_other_threads_on_failure(rsrc):
 @pytest.mark.parametrize("failure,code_", [(page(page_text=BLOCK_TEXT), "blocked"),
                                           (page(status=429), "rate_limited")])
 def test_block_cancels_pending_threads_and_preserves_all_posts(rsrc, failure, code_):
-    fake = FakeEgo(printed(SEARCH), batch_pages(best_thread(), failure, None, None, None))
+    fake = FakePages(printed(SEARCH), batch_pages(best_thread(), failure, None, None, None))
     code, out = rsrc(["search", "q", "--with-comments", "5"], fake)
-    assert code == 1 and out["error"]["code"] == code_ and len(fake.calls) == 2
+    assert code == 1 and out["error"]["code"] == code_ and len(fake.tabs) == 6 and fake.all_closed()
     assert "5 thread pages had already been requested" in out["meta"]["notes"][-1]
     assert sum(a["requests"] for a in out["meta"]["attempts"]) == 6
     assert [i["id"] for i in out["items"] if i["raw"]["kind"] == "post"] == [
@@ -599,14 +660,14 @@ def test_search_rejects_unconfirmed_sort_and_wrong_parent(rsrc):
     thread["comments"][0]["attrs"]["postid"] = "t3_other"
     for bad, reason in [(thread, "url_mismatch"), ({**thread, "comment_sort": "Sort by New"}, "upstream_error"),
                         (READ_STATES["removed"], "url_mismatch")]:
-        code, out = rsrc(["search", "q", "--with-comments", "1"], FakeEgo(printed(SEARCH), batch_pages(bad)))
+        code, out = rsrc(["search", "q", "--with-comments", "1"], FakePages(printed(SEARCH), batch_pages(bad)))
         assert code == 1 and out["error"]["code"] == reason and len(out["items"]) == 7
 
 
 def test_blocked_search_pagination_does_not_start_thread_reads(rsrc):
-    fake = FakeEgo(printed({**SEARCH, "status": 429}))
+    fake = FakePages(printed({**SEARCH, "status": 429}))
     code, out = rsrc(["search", "q", "--with-comments"], fake)
-    assert code == 1 and len(fake.calls) == 1 and len(out["items"]) == 7
+    assert code == 1 and len(fake.tabs) == 1 and len(out["items"]) == 7
     assert out["error"]["code"] == "rate_limited"
 
 
@@ -614,15 +675,15 @@ def test_no_comments_is_success_and_removed_thread_is_named(rsrc):
     thread = best_thread()
     thread["comments"] = []
     thread["post"]["attrs"]["comment-count"] = "0"
-    code, out = rsrc(["search", "q", "--with-comments", "1"], FakeEgo(printed(SEARCH), batch_pages(thread)))
+    code, out = rsrc(["search", "q", "--with-comments", "1"], FakePages(printed(SEARCH), batch_pages(thread)))
     assert code == 0 and out["meta"]["failed"] == []
     thread["post"]["removal_notice"] = READ_STATES["removed"]["post"]["removal_notice"]
-    code, out = rsrc(["search", "q", "--with-comments", "1"], FakeEgo(printed(SEARCH), batch_pages(thread)))
+    code, out = rsrc(["search", "q", "--with-comments", "1"], FakePages(printed(SEARCH), batch_pages(thread)))
     assert code == 1 and out["meta"]["failed"][0]["code"] == "not_found"
 
 
 def test_read_best_uses_reddits_confidence_sort(rsrc):
-    fake = FakeEgo(printed(THREAD))
+    fake = FakePages(printed(THREAD))
     code, out = rsrc(["read", "1xootop", "--sort", "best"], fake)
     assert code == 0 and out["input"]["sort"] == "best"
     assert fake.input()["url"].endswith("?sort=confidence")
@@ -642,15 +703,15 @@ def test_recorded_best_order_keeps_scores_authors_and_links():
 
 
 def test_search_replaced_by_login_keeps_posts_and_stops(rsrc):
-    fake = FakeEgo(printed({**SEARCH, "lost_results": True, "page_text": "Log in to continue"}))
+    fake = FakePages(printed({**SEARCH, "lost_results": True, "page_text": "Log in to continue"}))
     code, out = rsrc(["search", "q", "--with-comments"], fake)
     assert code == 1 and out["error"]["code"] == "blocked" and len(out["items"]) == 7
-    assert len(fake.calls) == 1
+    assert len(fake.tabs) == 1
 
 
 def test_crossed_batch_results_never_attach_a_comment_to_another_thread(rsrc):
     second = SEARCH["posts"][1]["context"]["post"]["id"]
-    fake = FakeEgo(printed(SEARCH), batch_pages(best_thread(second), best_thread()))
+    fake = FakePages(printed(SEARCH), batch_pages(best_thread(second), best_thread()))
     code, out = rsrc(["search", "q", "--with-comments", "2"], fake)
     assert code == 1 and [f["code"] for f in out["meta"]["failed"]] == ["url_mismatch"] * 2
     assert all(i["raw"]["kind"] == "post" for i in out["items"])
@@ -667,7 +728,7 @@ def test_short_groups_keep_their_comments_and_name_the_reason(rsrc, shortfall, r
     record["href"] = "/comments/1y0zet7/"
     thread["comments"] = thread["comments"][:2]
     thread["shortfall"] = shortfall
-    fake = FakeEgo(printed({**SEARCH, "posts": [record]}), batch_pages(thread))
+    fake = FakePages(printed({**SEARCH, "posts": [record]}), batch_pages(thread))
     code, out = rsrc(["search", "q", "--limit", "1", "--with-comments"], fake)
     assert code == 0 and len(out["items"]) == 3
     assert out["meta"]["notes"] == [f"t3_1y0zet7: 2 of 3 readable top-level comments ({reason})"]
@@ -681,7 +742,7 @@ def test_pin_omission_and_shortfall_notes_belong_to_the_thread(rsrc, remaining):
     thread.update(comments=thread["comments"][1:1 + remaining], skipped_pinned=1)
     if remaining < 3:
         thread["shortfall"] = "complete"
-    fake = FakeEgo(printed({**SEARCH, "posts": [post]}), batch_pages(thread))
+    fake = FakePages(printed({**SEARCH, "posts": [post]}), batch_pages(thread))
     code, out = rsrc(["search", "q", "--limit", "1", "--with-comments"], fake)
     assert code == 0 and len(out["items"]) == remaining + 1
     notes = [f"{post_id}: skipped 1 pinned comment"]
@@ -691,7 +752,7 @@ def test_pin_omission_and_shortfall_notes_belong_to_the_thread(rsrc, remaining):
 
 
 def test_read_renders_bodies_as_markdown_and_keeps_gallery_images_links_and_comment_images(rsrc):
-    code, out = rsrc(["read", "https://www.reddit.com/r/LocalLLaMA/comments/1y6b8yu/"], FakeEgo(printed(THREAD_HTML)))
+    code, out = rsrc(["read", "https://www.reddit.com/r/LocalLLaMA/comments/1y6b8yu/"], FakePages(printed(THREAD_HTML)))
 
     assert code == 0
     post, *comments = out["items"]
@@ -710,7 +771,7 @@ def test_read_renders_bodies_as_markdown_and_keeps_gallery_images_links_and_comm
 def test_a_gallery_slide_caption_follows_its_image(rsrc):
     thread = json.loads(json.dumps(THREAD_HTML))
     thread["post"]["gallery"][1]["caption"] = "Rack city"
-    code, out = rsrc(["read", "https://www.reddit.com/r/LocalLLaMA/comments/1y6b8yu/"], FakeEgo(printed(thread)))
+    code, out = rsrc(["read", "https://www.reddit.com/r/LocalLLaMA/comments/1y6b8yu/"], FakePages(printed(thread)))
 
     assert code == 0 and "![image](https://i.redd.it/p8tjh93bq04i1.png)\nRack city\n\n" in out["items"][0]["text"]
 
@@ -719,6 +780,24 @@ def test_a_body_whose_html_renders_to_nothing_keeps_its_on_screen_text(rsrc):
     thread = json.loads(json.dumps(THREAD_HTML))
     thread["post"].update(html="<div> </div>", gallery=[], text="Shown on screen")
     thread["post"]["attrs"]["post-type"] = "text"
-    code, out = rsrc(["read", "https://www.reddit.com/r/LocalLLaMA/comments/1y6b8yu/"], FakeEgo(printed(thread)))
+    code, out = rsrc(["read", "https://www.reddit.com/r/LocalLLaMA/comments/1y6b8yu/"], FakePages(printed(thread)))
 
     assert code == 0 and out["items"][0]["text"] == "Shown on screen"
+
+
+def test_a_thread_that_times_out_does_not_discard_another(rsrc):
+    second = SEARCH["posts"][1]["context"]["post"]["id"]
+    fake = FakePages(printed(SEARCH), Batch(TimeoutError("thread timed out"), best_thread(second)))
+    code, out = rsrc(["search", "q", "--with-comments", "2"], fake)
+    assert [f["code"] for f in out["meta"]["failed"]] == ["timeout"]
+    assert any(i["raw"]["kind"] == "comment" and i["raw"]["attrs"]["postid"] == second for i in out["items"])
+    assert code == 0 and fake.all_closed()
+
+
+def test_batch_threads_open_in_their_own_background_tabs_and_close(rsrc):
+    first, second = [r["context"]["post"]["id"] for r in SEARCH["posts"][:2]]
+    fake = FakePages(printed(SEARCH), Batch(best_thread(first), best_thread(second)))
+    code, out = rsrc(["search", "q", "--with-comments", "2"], fake)
+    assert code == 0 and len(fake.tabs) == 3 and fake.all_closed()
+    assert [tab.url for tab in fake.tabs[1:]] == fake.input(1)["urls"]
+    assert all(url.endswith("?sort=confidence") for url in fake.input(1)["urls"])

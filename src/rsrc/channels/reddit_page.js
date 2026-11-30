@@ -1,7 +1,25 @@
-// Run by `ego-browser nodejs -e` with `const INPUT = {...};` prepended by rsrc.channels.reddit.
-// INPUT: {action: "search"|"read", url, space, limit, max_scrolls, comments}.
-// Loads one Reddit page in its own task space, copies fields out of the DOM, closes the space,
-// and prints one `RSRC_REDDIT <json>` line. All interpretation happens in Python.
+// Page functions rsrc.channels.reddit runs in a background Copper tab of its own, which rsrc
+// opened on INPUT.url and waited for. `loadPage(INPUT)` reads a search or thread page;
+// `previewThread(INPUT)` reads one thread of a `search --with-comments` batch, each in its own
+// tab. Both copy fields out of the DOM and return JSON; all interpretation happens in Python.
+// INPUT: {action: "search"|"read"|"batch", url, limit, max_scrolls, comment, attrs, ...}.
+
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Copper's eval does not wait on the page, so the waits happen here: `test()` every 100 ms until it
+// returns something truthy (returned) or `timeout` ms pass (null). An exception in `test` propagates.
+async function waitUntil(test, timeout) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    const value = test();
+    if (value) return value;
+    if (Date.now() >= end) return null;
+    await pause(100);
+  }
+}
+
+// WebKit reports no navigation status (undefined); Chromium does.
+const navigationStatus = () => performance.getEntriesByType("navigation")[0]?.responseStatus;
 
 function readSearch() {
   const parse = (node) => {
@@ -39,7 +57,7 @@ function threadReady(comment) {
     return hasBody(body);
   }
   const status = performance.getEntriesByType("navigation")[0]?.responseStatus;
-  return (status === 404 || (comment && status === 200)) &&
+  return (status === undefined || status === 404 || (comment && status === 200)) &&
     document.querySelector("h1")?.innerText.trim().toLowerCase() === "page not found";
 }
 
@@ -143,29 +161,23 @@ function readThread(attrs) {
 }
 
 const UNIT = '[data-testid="sdui-post-unit"]';
-async function loadPage(task) {
+async function loadPage(INPUT) {
   let paginationStatus;
-  const out = { loads: 0, url: null, title: null, page_text: null, search_page: false,
+  const out = { loads: 1, url: null, title: null, page_text: null, search_page: false,
               posts: [], post: null, comments: [] };
-  const page = task.page("p1");
-  await page.goto(INPUT.url, { timeout: 30000 });
-  out.loads = 1;
   const guarded = INPUT.comment_search || INPUT.action === "comments" || INPUT.comment;
-  if (guarded) {
-    out.status = await page.evaluate(() => performance.getEntriesByType("navigation")[0]?.responseStatus);
-  }
+  if (guarded) out.status = navigationStatus();
   const denied = [401, 403, 429].includes(out.status);
   if (!denied && INPUT.action === "search") {
-    await page.waitForSelector(`${UNIT}, search-results-page-tabs`, { timeout: 15000 }).catch(() => {});
-    out.posts = await page.evaluate(readSearch);
+    await waitUntil(() => document.querySelector(`${UNIT}, search-results-page-tabs`), 15000);
+    out.posts = readSearch();
     // Reddit renders about 7 results and loads more only as the page scrolls.
     for (let i = 0; i < INPUT.max_scrolls && out.posts.length < INPUT.limit; i++) {
       const before = out.posts.length;
       if (guarded && !before) break;
-      await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-      await page.waitForFunction((n) => document.querySelectorAll('[data-testid="sdui-post-unit"]').length > n,
-                                 before, { timeout: 8000 }).catch(() => {});
-      const next = await page.evaluate(readSearch);
+      window.scrollTo(0, document.body.scrollHeight);
+      await waitUntil(() => document.querySelectorAll(UNIT).length > before, 8000);
+      const next = readSearch();
       if (guarded && before && !next.length) {
         out.lost_results = true;
         out.loads += 1;
@@ -173,110 +185,58 @@ async function loadPage(task) {
       }
       out.posts = next;
       if (guarded) {
-        const status = await page.evaluate(() => performance.getEntriesByType("resource").find((r) =>
+        const status = performance.getEntriesByType("resource").find((r) =>
           r.name.startsWith(location.origin + "/svc/shreddit/search/") && [401, 403, 429].includes(r.responseStatus)
-        )?.responseStatus);
+        )?.responseStatus;
         if (status) { paginationStatus = status; out.loads += 1; break; }
       }
       if (out.posts.length <= before) break;
       out.loads += 1;
     }
   } else if (!denied) {
-    await page.waitForFunction(threadReady, INPUT.comment, { timeout: 15000 }).catch((error) => {
-      // Only a timeout says the linked comment is absent. Any other failure says nothing about it.
-      if (INPUT.comment && !/time.?out|timed out/i.test(String(error))) throw error;
-    });
-    Object.assign(out, await page.evaluate(readThread, INPUT.attrs));
+    // A timeout here only says the linked comment is absent; any other failure propagates.
+    await waitUntil(() => threadReady(INPUT.comment), 15000);
+    Object.assign(out, readThread(INPUT.attrs));
     // The page of a comment that does not exist shows the post and no comment section.
-    if (INPUT.comment) out.comment_tree = await page.evaluate(() => !!document.querySelector("shreddit-comment-tree"));
+    if (INPUT.comment) out.comment_tree = !!document.querySelector("shreddit-comment-tree");
   }
-  Object.assign(out, await page.evaluate(pageState));
+  Object.assign(out, pageState());
   // A failed pagination request may have a different status than the main document.
   if (paginationStatus) out.status = paginationStatus;
   return out;
 }
 
-async function loadBatch(task) {
-  const pages = [task.page("p1")];
-  while (pages.length < INPUT.urls.length) pages.push(await task.newPage());
-  const rows = pages.map(() => ({ cancelled: true }));
-  let signalStop;
-  const stop = new Promise(resolve => { signalStop = resolve; });
-  let stopped = false;
+// One thread of a batch, in its own tab: waits until the thread is readable, a wall shows, or the
+// render deadline passes. `wall` tells rsrc to stop the other tabs of the batch.
+async function previewThread(INPUT) {
   const markers = [...INPUT.block_markers, ...INPUT.rate_markers];
-  // A single waitForFunction on a slow tab can queue reads of faster tabs behind
-  // it. Probe the current document without waiting for navigation or animation frames.
-  const probe = `(() => {
-    if (location.href === "about:blank") return null;
-    if (!(${previewReady})(${JSON.stringify(markers)})) return { waiting: true };
-    const state = (${pageState})();
-    if (![401, 403, 429].includes(state.status)) Object.assign(state, (${readThread})(${JSON.stringify(INPUT.attrs)}));
-    return state;
-  })()`;
   const started = Date.now();
-  if (INPUT.owner_pid) process.kill(INPUT.owner_pid, 0);
-  // Ego serializes goto() through document commit. Dispatch from fresh blank tabs,
-  // and acknowledge this single batch before observing any of its responses.
-  const dispatches = await Promise.allSettled(pages.map((page, index) =>
-    page.evaluate(url => { location.assign(url); }, INPUT.urls[index])));
-  await Promise.race([stop, Promise.all(pages.map(async (page, i) => {
-    let row;
-    try {
-      if (dispatches[i].status === "rejected") throw dispatches[i].reason;
-      let renderDeadline;
-      while (!stopped) {
-        const receipt = await page.cdp("Runtime.evaluate", { expression: probe, returnByValue: true });
-        if (stopped) return;
-        if (receipt.exceptionDetails) throw new Error("could not read the thread document");
-        const state = receipt.result.value;
-        if (state && !renderDeadline) renderDeadline = Date.now() + 15000;
-        if (state?.post && !state.post.removal_notice) {
-          if ((!state.comment_sort && state.comments.length) || (state.comments.length < 3 && !state.complete_tree)) {
-            state.waiting = Date.now() < renderDeadline;
-            if (!state.waiting) state.shortfall = "deadline";
-          } else if (state.comments.length < 3) {
-            state.shortfall = "complete";
-          }
-        }
-        if (state && !state.waiting) {
-          const text = (state.title + "\n" + state.page_text).toLowerCase();
-          const wall = [401, 403, 429].includes(state.status) || state.login_wall || state.community_gate ||
-            (!state.post && markers.some(marker => text.includes(marker)));
-          row = { page: state };
-          if (wall) { stopped = true; signalStop(); }
-          break;
-        }
-        if (Date.now() >= (renderDeadline || started + 30000)) throw new Error("thread timed out");
-        await new Promise(resolve => setTimeout(resolve, 80));
+  let renderDeadline;
+  for (;;) {
+    let state = null;
+    if (location.href !== "about:blank") {
+      if (!previewReady(markers)) state = { waiting: true };
+      else {
+        state = pageState();
+        if (![401, 403, 429].includes(state.status)) Object.assign(state, readThread(INPUT.attrs));
       }
-      if (!row) return;
-    } catch (error) {
-      if (stopped) return;
-      row = { error: /time.?out|timed out/i.test(String(error)) ? "timeout" : "upstream_error" };
     }
-    rows[i] = { ...row, ms: Date.now() - started };
-  }))]);
-  return { loads: pages.length, rows };
-}
-
-const task = await taskSpace(INPUT.space);
-let timer;
-let output;
-try {
-  const work = INPUT.action === "batch" ? loadBatch(task) : loadPage(task);
-  if (INPUT.owner_pid) {
-    const ownerExit = new Promise((_, reject) => {
-      timer = setInterval(() => {
-        try { process.kill(INPUT.owner_pid, 0); }
-        catch (error) { if (error.code === "ESRCH") reject(new Error("rsrc exited")); }
-      }, 100);
-    });
-    output = await Promise.race([work, ownerExit]);
-  } else {
-    output = await work;
+    if (state && !renderDeadline) renderDeadline = Date.now() + 15000;
+    if (state?.post && !state.post.removal_notice) {
+      if ((!state.comment_sort && state.comments.length) || (state.comments.length < 3 && !state.complete_tree)) {
+        state.waiting = Date.now() < renderDeadline;
+        if (!state.waiting) state.shortfall = "deadline";
+      } else if (state.comments.length < 3) {
+        state.shortfall = "complete";
+      }
+    }
+    if (state && !state.waiting) {
+      const text = (state.title + "\n" + state.page_text).toLowerCase();
+      const wall = [401, 403, 429].includes(state.status) || state.login_wall || state.community_gate ||
+        (!state.post && markers.some(marker => text.includes(marker)));
+      return { page: state, wall: !!wall };
+    }
+    if (Date.now() >= (renderDeadline || started + 30000)) throw new Error("thread timed out");
+    await pause(80);
   }
-} finally {
-  if (timer) clearInterval(timer);
-  await task.finish({ keep: [] });
 }
-console.log("RSRC_REDDIT " + JSON.stringify(output));

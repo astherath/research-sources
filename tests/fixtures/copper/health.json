@@ -1,0 +1,12 @@
+{
+  "headless": false,
+  "health": {
+    "headless": false,
+    "mcp": "/mcp",
+    "name": "copper",
+    "port": 4123,
+    "running": true,
+    "version": "1.0.20261127.126"
+  },
+  "jev": true
+}

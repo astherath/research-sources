@@ -4,7 +4,7 @@ import stat
 import time
 from types import SimpleNamespace
 
-from rsrc import checks, chrome, proc
+from rsrc import checks, copper
 from rsrc import envelope as env
 from rsrc.channels import appstore, instagram, linkedin
 from rsrc.channels import hn as hnc
@@ -12,7 +12,7 @@ from rsrc.channels import reddit as rc
 from rsrc.channels import reddit_archive
 from rsrc.channels import x as xc
 from rsrc.channels import youtube as ytc
-from rsrc.channels.x import auth, connection, fx, search
+from rsrc.channels.x import auth, browser, fx, search
 from rsrc.http import CapReached, Client, HttpError
 
 CHANNEL = "check"
@@ -31,17 +31,18 @@ def register(subparsers) -> None:
     parser = subparsers.add_parser("check", help=f"probe each channel's setup ({', '.join(NAMES)})",
                                    description="By default check six channels. Probe HN "
                                                "and the App Store catalog, and read YouTube "
-                                               "metadata with yt-dlp. X setup and Ego Lite "
-                                               "are checked locally unless their live flag is set. Without Ego Lite, "
+                                               "metadata with yt-dlp. X setup and Copper "
+                                               "are checked locally unless their live flag is set. Without Copper, "
                                                "Reddit check verifies one archived thread. Name instagram to probe FastDL.")
     parser.add_argument("channels", nargs="*", type=_channel_name, metavar="CHANNEL",
                         help=f"channels to check: {', '.join(NAMES)} (default: all except instagram)")
     parser.add_argument("--live-x", action="store_true",
-                        help=f"also read one public post (ID {LIVE_X_POST}, jack's first) and, when fxtwitter is in the search order, "
-                             "run one FxTwitter search (no login; 1 request for the read, up to 4 when it "
-                             "has to retry, and 1 for the search)")
+                        help=f"also read one public post (ID {LIVE_X_POST}, jack's first); when x-copper is in the search "
+                             "order, load x.com/robots.txt in Copper and check its X login (1 page load, no search); "
+                             "when fxtwitter is, run one FxTwitter search (no login; 1 request for the read, up to 4 "
+                             "when it has to retry, and 1 for the search)")
     parser.add_argument("--live-reddit", action="store_true",
-                        help="also load one Reddit search page in Ego (1 page load, in your browser)")
+                        help="also load one Reddit search page in Copper (1 page load, in a background tab)")
     parser.set_defaults(run=run, action="check")
 
 
@@ -97,42 +98,31 @@ def probe_x(ctx, live: bool, attempts: list) -> tuple[str, dict]:
     if raw["file_exists"]:
         mode = stat.S_IMODE(path.stat().st_mode)
         raw["file_mode"] = f"{mode:o}"
+    reachable = copper.Copper(ctx).reachable()
+    raw["x_copper"] = {"reachable": reachable}
     try:
-        order = auth.load_search_order(environ)
+        order = auth.load_search_order(environ, copper_ready=lambda: reachable)
         raw["search_order"] = list(order)
     except auth.CookieError as e:
         raise _Failed(e.code, str(e), raw) from None
-    raw["x_chrome"] = {"configured": auth.chrome_settings_path(environ).exists(), "reachable": None}
-    try:
-        config = auth.chrome_settings(environ)
-        if config:
-            endpoint, managed = config
-            raw["x_chrome"]["reachable"] = False
-            if managed:
-                if not connection.active(connection.profile_path(environ)):
-                    raise chrome.ChromeError(chrome.UNREACHABLE)
-            else:
-                chrome.discover(endpoint)
-            raw["x_chrome"]["reachable"] = True
-    except (chrome.ChromeError, auth.CookieError) as e:
-        if order[0] == "x-chrome":
-            raise _Failed("config", str(e), raw) from None
-    if order[0] == "x-chrome" and not raw["x_chrome"]["configured"]:
-        raise _Failed("config", "Chrome is not configured. Run rsrc x connect.", raw)
-    labels = {"x-chrome": "x-chrome with Google Chrome", "fxtwitter": "fxtwitter (no login)", "x-graphql": "x-graphql with your X session",
-              "x-browser": "x-browser with the X account signed in to Ego Lite"}
+    labels = {"fxtwitter": "fxtwitter (no login)", "x-graphql": "x-graphql with your X session",
+              "x-copper": "x-copper with the X account signed in to Copper"}
     searching = f"search via {labels[order[0]]}"
     if len(order) > 1:
         searching += f", then {labels[order[1]]} on upstream_error or network_error"
     if order[0] == "fxtwitter" and not live:
         searching += ("; FxTwitter's public search is unchecked and has been unavailable at times: "
                       "--live-x tests it, and docs/x-session.md sets up search with your own X session")
-    if order == ("x-chrome",):
+    if order == ("x-copper",):
+        if not reachable:
+            raise _Failed("config", copper.NOT_RUNNING, raw)
         raw["x_graphql"] = "unchecked"
-        text = searching + "; Chrome endpoint reachable"
+        text = searching + "; Copper answered"
         if live:
             raw["live"] = _live_read(ctx, attempts, raw)
-            text += "; public post read succeeded; signed-in search unchecked"
+            raw["live"]["copper_login"] = _live_copper_login(ctx, attempts, raw)
+            text += (f"; fxtwitter read of post {LIVE_X_POST} ok; Copper loaded x.com with an X login; "
+                     "signed-in search unchecked")
         return text, raw
     try:
         auth.load_cookies(environ)  # the values are discarded; only success matters
@@ -146,8 +136,8 @@ def probe_x(ctx, live: bool, attempts: list) -> tuple[str, dict]:
         x_graphql = (f"x-graphql: cookies {', '.join(auth.KEYS)} present ({where}); "
                      f"query-ID cache {raw['query_id_cache']['state']}")
     text = f"{searching}; {x_graphql}"
-    if not raw["x_chrome"]["configured"]:
-        text += "; Google Chrome is not configured. Run rsrc x connect."
+    if not reachable:
+        text += "; Copper is not running, so signed-in search through Copper is off"
     if live:
         raw["live"] = _live_read(ctx, attempts, raw)
         text += f"; fxtwitter read of post {LIVE_X_POST} ok"
@@ -192,6 +182,31 @@ def _live_read(ctx, attempts: list, raw: dict) -> dict:
     return {"post": LIVE_X_POST, "source": record["source"], "requests": client.requests_made}
 
 
+def _live_copper_login(ctx, attempts: list, raw: dict) -> str:
+    """One page load in a background Copper tab: x.com/robots.txt, then whether the page sees an
+    X login (the ct0 and twid cookies). No request goes to X's API."""
+    started = time.monotonic()
+    probe = ("() => JSON.stringify({href: location.href, ct0: /(?:^|; )ct0=/.test(document.cookie), "
+             "twid: /(?:^|; )twid=/.test(document.cookie)})")
+    try:
+        with copper.open_tab(ctx, browser.ORIGIN_PAGE) as tab:
+            state = json.loads(tab.eval(probe))
+    except copper.CopperError as e:
+        attempts.append(env.attempt(auth.COPPER_BACKEND, e.code, 1, env.elapsed_ms(started)))
+        raise _Failed(e.code, str(e), raw) from None
+    except ValueError:
+        attempts.append(env.attempt(auth.COPPER_BACKEND, "upstream_error", 1, env.elapsed_ms(started)))
+        raise _Failed("upstream_error", "Copper returned an unreadable page state", raw) from None
+    if state.get("href") != browser.ORIGIN_PAGE:
+        attempts.append(env.attempt(auth.COPPER_BACKEND, "blocked", 1, env.elapsed_ms(started)))
+        raise _Failed("blocked", f"Copper did not stay on {browser.ORIGIN_PAGE}. " + browser.MESSAGES["challenge"], raw)
+    if not (state.get("ct0") and state.get("twid")):
+        attempts.append(env.attempt(auth.COPPER_BACKEND, "auth_failed", 1, env.elapsed_ms(started)))
+        raise _Failed("auth_failed", browser.MESSAGES["auth_failed"], raw)
+    attempts.append(env.attempt(auth.COPPER_BACKEND, "ok", 1, env.elapsed_ms(started)))
+    return "signed_in"
+
+
 def _live_search(ctx, attempts: list, raw: dict, x_graphql: str) -> str:
     """One FxTwitter search request; returns the sentence for the item text. `x_graphql` is the
     sentence on the session cookies, repeated in the failure when x-graphql is in the order.
@@ -229,51 +244,38 @@ def _live_search(ctx, attempts: list, raw: dict, x_graphql: str) -> str:
 
 # --- reddit ------------------------------------------------------------------------
 
-REDDIT_PROBE = 'const s = await listTaskSpaces(); console.log("RSRC_REDDIT_OK " + s.length);'
-REDDIT_PROBE_TIMEOUT = 20  # listing task spaces is local; a hung Ego should not hold check for 2 min
-
-
 def probe_reddit(ctx, live: bool, attempts: list) -> tuple[str, dict]:
-    """Check local Ego Lite, or verify an archived thread when Ego Lite is missing.
-    An explicit live check requires Ego Lite and reads one search result."""
+    """Ask Copper whether it is running, or verify an archived thread when it is not.
+    An explicit live check requires Copper and reads one search result."""
     started = time.monotonic()
     try:
-        result = (ctx.runner or proc.run)(["ego-browser", "nodejs", "-e", REDDIT_PROBE], REDDIT_PROBE_TIMEOUT)
-    except proc.Missing:
-        attempts.append(env.attempt(rc.BACKEND, "config"))
+        copper.Copper(ctx).health()
+    except copper.CopperError as e:
+        attempts.append(env.attempt(rc.BACKEND, "config", ms=env.elapsed_ms(started)))
         if live:
-            raise _Failed("config", "Reddit search requires Ego Lite; ego-browser was not found") from None
+            raise _Failed("config", f"Reddit search requires Copper: {e}") from None
         read = reddit_archive.read(ctx, {"post": ARCHIVE_REDDIT_POST, "sort": "top", "comments": 1},
                                    ARCHIVE_REDDIT_POST)
         attempts.extend(read["meta"]["attempts"])
-        raw = {"ego_browser": "missing", "thread_read": read["backend"] if read["ok"] else None}
-        search_requirement = "Reddit search requires Ego Lite"
+        raw = {"copper": "unavailable", "thread_read": read["backend"] if read["ok"] else None}
+        search_requirement = f"Reddit search requires Copper ({e})"
         if read["error"]:
             raise _Failed(read["error"]["code"], f"{read['error']['message']}. {search_requirement}. ", raw)
         return f"Thread reads work through the Arctic Shift archive. {search_requirement}.", raw
-    except proc.Timeout:
-        attempts.append(env.attempt(rc.BACKEND, "timeout", ms=env.elapsed_ms(started)))
-        raise _Failed("timeout", f"ego-browser did not answer within {REDDIT_PROBE_TIMEOUT} s; "
-                                 "is Ego Lite running?") from None
-    if result.code != 0 or rc.result_line(result, "RSRC_REDDIT_OK") is None:
-        attempts.append(env.attempt(rc.BACKEND, "upstream_error", ms=env.elapsed_ms(started)))
-        tail = rc.output_tail(result, "RSRC_REDDIT_OK")
-        what = f"ego-browser exited with code {result.code}" if result.code else "ego-browser printed no answer"
-        raise _Failed("upstream_error", what + (f": {tail}" if tail else "") + "; is Ego Lite running?")
     attempts.append(env.attempt(rc.BACKEND, "ok", ms=env.elapsed_ms(started)))
     if not live:
-        return "ego-browser answered (no Reddit request made)", {"ego_browser": "ok"}
+        return "Copper answered (no Reddit request made)", {"copper": "ok"}
     search = rc.run_search(SimpleNamespace(query=LIVE_REDDIT_QUERY, subreddit=None, time="month",
                                            sort="relevance", limit=1), ctx)
     attempts.extend(search["meta"]["attempts"])
-    raw = {"ego_browser": "ok", "live": {"query": LIVE_REDDIT_QUERY, "posts": len(search["items"])}}
+    raw = {"copper": "ok", "live": {"query": LIVE_REDDIT_QUERY, "posts": len(search["items"])}}
     if search["error"]:
         raise _Failed(search["error"]["code"], search["error"]["message"], raw)
     if not search["items"]:
         # A common word with no results in the past month is a page rsrc could not read.
         attempts[-1]["outcome"] = "upstream_error"
         raise _Failed("upstream_error", f"Reddit search for {LIVE_REDDIT_QUERY!r} returned no results", raw)
-    return "ego-browser answered; one Reddit search page read (1 page load in Ego)", raw
+    return "Copper answered; one Reddit search page read (1 page load in a background Copper tab)", raw
 
 
 # --- hn ----------------------------------------------------------------------------

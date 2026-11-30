@@ -1,18 +1,20 @@
 async ({path, variables, application, features, id}) => {
-  const nav = performance.getEntriesByType("navigation")[0];
-  if (nav?.responseStatus === 429) return {error: "rate_limited", dispatched: false};
+  // WebKit (Copper) reports no navigation status: undefined is read as a loaded page.
+  const status = performance.getEntriesByType("navigation")[0]?.responseStatus ?? 200;
+  if (status === 429) return {error: "rate_limited", dispatched: false};
   if (location.origin === "https://x.com" && document.contentType === "text/html" &&
       document.querySelector('iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"]'))
     return {error: "blocked", challenge: true, dispatched: false};
   if (location.href !== "https://x.com/robots.txt" || document.contentType !== "text/plain"
-      || nav?.responseStatus !== 200) return {error: "blocked", dispatched: false};
-  const csrf = await cookieStore.get("ct0");
+      || status !== 200) return {error: "blocked", dispatched: false};
+  const csrf = (typeof cookieStore === "object" && (await cookieStore.get("ct0"))?.value)
+    || document.cookie.match(/(?:^|; )ct0=([^;]*)/)?.[1];
   if (!csrf) return {error: "auth_failed", dispatched: false};
   let response;
   try {
     response = await fetch(path + "?" + new URLSearchParams({variables: JSON.stringify(variables)}), {
       method: "POST", credentials: "same-origin", redirect: "error", cache: "no-store",
-      headers: {authorization: "Bearer " + application, "x-csrf-token": csrf.value,
+      headers: {authorization: "Bearer " + application, "x-csrf-token": csrf,
         "content-type": "application/json", "x-twitter-active-user": "yes",
         "x-twitter-auth-type": "OAuth2Session", "x-twitter-client-language": "en"},
       body: JSON.stringify({features, queryId: id}), signal: AbortSignal.timeout(10000)

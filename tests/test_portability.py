@@ -111,7 +111,7 @@ def test_envelope_is_utf8_even_when_stdout_is_a_legacy_codepage(monkeypatch):
 
 
 def test_browser_lock_refuses_a_second_holder(tmp_path):
-    path = tmp_path / "x-browser.lock"
+    path = tmp_path / "x-copper.lock"
     with path.open("a") as first, path.open("a") as second:
         browser._lock(first)
         with pytest.raises((BlockingIOError, PermissionError)):

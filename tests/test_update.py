@@ -12,7 +12,7 @@ DAY = 24 * 60 * 60
 
 
 class Releases:
-    """Stands in for PyPI: answers with `latest`, or raises it, and counts the requests."""
+    """Stands in for the fork's pyproject.toml: answers with `latest`, or raises it, and counts the requests."""
 
     def __init__(self, latest):
         self.latest = latest
@@ -39,7 +39,20 @@ def test_a_newer_release_is_named_with_the_command_that_installs_it(environ, tmp
     prefix.mkdir(parents=True)
     (prefix / "uv-receipt.toml").write_text("", encoding="utf-8")
     assert note(environ, Releases("1.10.0"), prefix=str(prefix)) == (
-        "rsrc 1.10.0 is out and this is 1.2.0. To update, run: uv tool upgrade research-sources")
+        "rsrc 1.10.0 is out and this is 1.2.0. To update, run: "
+        "uv tool install --force git+https://github.com/astherath/research-sources")
+
+
+@pytest.mark.parametrize("version,latest", [("0.2.0+copper.1", "0.2.0+copper.2"), ("0.2.0", "0.2.0+copper.1"),
+                                            ("0.2.0+copper.1", "0.3.0"), ("0.2.0+copper.9", "0.2.0+copper.10")])
+def test_a_newer_fork_build_is_named(environ, version, latest):
+    assert note(environ, Releases(latest), version=version).startswith(f"rsrc {latest} is out and this is {version}.")
+
+
+@pytest.mark.parametrize("version,latest", [("0.2.0+copper.1", "0.2.0+copper.1"), ("0.2.0+copper.2", "0.2.0+copper.1"),
+                                            ("0.2.0+copper.1", "0.2.0"), ("0.3.0", "0.2.0+copper.5")])
+def test_the_same_or_an_older_fork_build_says_nothing(environ, version, latest):
+    assert note(environ, Releases(latest), version=version) is None
 
 
 @pytest.mark.parametrize("latest", ["1.2.0", "1.2", "1.2.0.0", "1.1.9", "0.9"])
@@ -53,7 +66,7 @@ def test_a_version_that_is_not_a_plain_release_is_never_compared(environ, versio
     assert note(environ, Releases(latest), version=version) is None
 
 
-def test_pypi_is_asked_once_a_day(environ):
+def test_the_fork_is_asked_once_a_day(environ):
     releases = Releases("1.3.0")
     assert note(environ, releases, at=1000.0)
     assert note(environ, releases, at=1000.0 + DAY - 1)
@@ -70,7 +83,7 @@ def test_a_clock_that_went_backwards_asks_again(environ):
     assert releases.requests == 2
 
 
-@pytest.mark.parametrize("failure", [OSError("no route"), HttpError("PyPI answered HTTP 503"),
+@pytest.mark.parametrize("failure", [OSError("no route"), HttpError("GitHub answered HTTP 503"),
                                      ValueError("not JSON"), KeyError("info")])
 def test_a_failed_check_says_nothing_and_waits_a_day(environ, failure):
     releases = Releases(failure)
@@ -108,10 +121,14 @@ def test_opting_out_makes_no_request(environ):
 
 
 @pytest.mark.parametrize("folders,receipt,expected", [
-    (("anywhere", "research-sources"), "uv-receipt.toml", "To update, run: uv tool upgrade research-sources"),
-    (("venvs", "research-sources"), "pipx_metadata.json", "To update, run: pipx upgrade research-sources"),
-    (("uv", "archive-v0", "708ZAb4MK"), None, "To use it, run rsrc as: uvx research-sources@latest"),
-    (("project", ".venv"), None, "To update, run: python3 -m pip install --upgrade research-sources"),
+    (("anywhere", "research-sources"), "uv-receipt.toml",
+     "To update, run: uv tool install --force git+https://github.com/astherath/research-sources"),
+    (("venvs", "research-sources"), "pipx_metadata.json",
+     "To update, run: pipx install --force git+https://github.com/astherath/research-sources"),
+    (("uv", "archive-v0", "708ZAb4MK"), None,
+     "To use it, run rsrc as: uvx --from git+https://github.com/astherath/research-sources rsrc"),
+    (("project", ".venv"), None,
+     "To update, run: python3 -m pip install --upgrade git+https://github.com/astherath/research-sources"),
 ])
 def test_the_update_advice_matches_how_rsrc_was_installed(tmp_path, folders, receipt, expected):
     prefix = tmp_path.joinpath(*folders)
@@ -125,7 +142,7 @@ def test_pip_advice_quotes_the_running_python(tmp_path):
     python = str(tmp_path / "my venv" / "python")
     advice = update.how_to_update(str(tmp_path), python)
     quoted = f'"{python}"' if os.name == "nt" else f"'{python}'"
-    assert advice == f"To update, run: {quoted} -m pip install --upgrade research-sources"
+    assert advice == f"To update, run: {quoted} -m pip install --upgrade git+https://github.com/astherath/research-sources"
 
 
 @pytest.mark.parametrize("checked_at", ["1" + "0" * 400, "-1e999", '"yesterday"', "null"])
@@ -146,21 +163,24 @@ def test_a_machine_with_no_home_folder_gets_no_note(monkeypatch):
 
 def _transport(status, body):
     def transport(method, url, headers, body_, *, timeout):
-        assert (method, url) == ("GET", "https://pypi.org/pypi/research-sources/json")
+        assert (method, url) == ("GET", "https://raw.githubusercontent.com/astherath/research-sources/main/pyproject.toml")
         assert timeout <= 2
         return status, body
     return transport
 
 
-def test_pypi_latest_reads_the_newest_version(monkeypatch):
-    monkeypatch.setattr(update, "urllib_transport", _transport(200, b'{"info": {"version": "1.3.0"}}'))
-    assert update.pypi_latest() == "1.3.0"
+def test_fork_latest_reads_the_version_on_main(monkeypatch):
+    pyproject = b'[project]\nname = "research-sources"\nversion = "0.2.0+copper.2"\n\n[tool.x]\nversion = "9"\n'
+    monkeypatch.setattr(update, "urllib_transport", _transport(200, pyproject))
+    assert update.fork_latest() == "0.2.0+copper.2"
 
 
-def test_pypi_latest_fails_on_an_error_status(monkeypatch):
-    monkeypatch.setattr(update, "urllib_transport", _transport(503, b"<html>"))
-    with pytest.raises(HttpError):
-        update.pypi_latest()
+@pytest.mark.parametrize("status,body,error", [(503, b"<html>", HttpError), (200, b"<html>", ValueError),
+                                               (200, b"[project]\nname = 'x'\n", KeyError)])
+def test_fork_latest_fails_on_an_error_status_or_an_unreadable_file(monkeypatch, status, body, error):
+    monkeypatch.setattr(update, "urllib_transport", _transport(status, body))
+    with pytest.raises(error):
+        update.fork_latest()
 
 
 @pytest.fixture
@@ -195,11 +215,11 @@ def test_a_failed_check_leaves_the_result_as_it_was(fake_channel, capsys, enviro
     assert _printed(capsys)["meta"]["notes"] == ["from the source"]
 
 
-def test_the_installed_command_checks_pypi(fake_channel, capsys, tmp_path, monkeypatch):
+def test_the_installed_command_checks_the_fork(fake_channel, capsys, tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     monkeypatch.delenv(update.OPT_OUT, raising=False)
     monkeypatch.setattr(update, "installed", lambda: "1.2.0")
-    monkeypatch.setattr(update, "pypi_latest", lambda: "1.3.0")
+    monkeypatch.setattr(update, "fork_latest", lambda: "1.3.0")
     assert cli.main(["found"]) == 0
     assert "rsrc 1.3.0" in _printed(capsys)["meta"]["notes"][1]
 

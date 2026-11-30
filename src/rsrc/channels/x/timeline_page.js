@@ -1,13 +1,16 @@
 async ({handle,limit,maxRequests,application,ops}) => {
   /* PROJECT_TWEET */
   let requests = 1;
-  if (performance.getEntriesByType("navigation")[0]?.responseStatus === 429) return {error:"rate_limited",requests};
+  // WebKit (Copper) reports no navigation status: undefined is read as a loaded page.
+  const status = performance.getEntriesByType("navigation")[0]?.responseStatus ?? 200;
+  if (status === 429) return {error:"rate_limited",requests};
   if (location.origin === "https://x.com" && document.contentType === "text/html" &&
       document.querySelector('iframe[src*="challenges.cloudflare.com"], input[name="cf-turnstile-response"]'))
     return {error: "blocked", challenge: true, requests};
   if (location.href !== "https://x.com/robots.txt" || document.contentType !== "text/plain" ||
-      performance.getEntriesByType("navigation")[0]?.responseStatus !== 200) return {error:"blocked",requests};
-  const csrf = await cookieStore.get("ct0");
+      status !== 200) return {error:"blocked",requests};
+  const csrf = (typeof cookieStore === "object" && (await cookieStore.get("ct0"))?.value)
+    || document.cookie.match(/(?:^|; )ct0=([^;]*)/)?.[1];
   if (!csrf) return {error:"auth_failed",requests};
   async function read(name,variables) {
     const op = ops[name];
@@ -16,7 +19,7 @@ async ({handle,limit,maxRequests,application,ops}) => {
     requests++;
     const resp = await fetch("/i/api/graphql/"+op.id+"/"+name+"?"+query, {credentials:"same-origin",redirect:"error",
       cache:"no-store",signal:AbortSignal.timeout(10000), headers:{authorization:"Bearer "+application,
-        "x-csrf-token":csrf.value,"x-twitter-auth-type":"OAuth2Session","x-twitter-active-user":"yes"}});
+        "x-csrf-token":csrf,"x-twitter-auth-type":"OAuth2Session","x-twitter-active-user":"yes"}});
     if (resp.status === 429) throw Error("rate_limited");
     if (resp.headers.get("content-type")?.includes("html")) throw Error("blocked");
     if ([401,403].includes(resp.status)) throw Error("auth_failed");

@@ -2,10 +2,12 @@
 
 `rsrc` is a command-line tool that lets an AI agent read sites that web search covers poorly: X, Reddit, Hacker News, YouTube and [three more](#sources).
 
+This fork routes every browser read through Copper, your own signed-in browser, and never starts or talks to any other browser.
+
 - **Finds what web search misses.** In a five-topic test, an agent with an early `rsrc` cited at least four URLs per topic that web search alone did not.
 - **Fast.** Most lookups take under a second. On X and Reddit, `rsrc` was 2 to 12 times faster than Agent-Reach.
 - **Honest.** A login wall, a CAPTCHA page or the wrong post is an error, never a result. `rsrc` had no false success in 264 test runs on its six sources.
-- **Free.** No API keys. Only X search and Reddit search need your own session.
+- **Free.** No API keys. Only X search and Reddit search need your own session, in Copper.
 
 The [measurements](docs/comparisons.md) have the method and limits behind each number.
 
@@ -22,25 +24,27 @@ Each command prints one JSON object with the text, author, date and engagement o
 You need Python 3.11 or newer and [uv](https://docs.astral.sh/uv/). `rsrc` has no other Python dependencies.
 
 ```sh
-uv tool install research-sources
+uv tool install git+https://github.com/astherath/research-sources
 rsrc check hn appstore
 ```
 
-The check sends one request to each source and prints the outcome under `meta.sources`.
+The check sends one request to each source and prints the outcome under `meta.sources`. Do not install `research-sources` from PyPI: that is the upstream build, which drives other browsers.
 
-Sites change, so update now and then with `uv tool upgrade research-sources`. Once a day `rsrc` asks PyPI for the newest version, and when yours is older it says so in `meta.notes` with the command to run. `RSRC_NO_UPDATE_CHECK=1` turns that off.
+Sites change, so update now and then with `uv tool install --force git+https://github.com/astherath/research-sources`. Once a day `rsrc` reads the version on this fork's `main`, and when yours is older it says so in `meta.notes` with the command to run. `RSRC_NO_UPDATE_CHECK=1` turns that off.
+
+X search, X timelines, Reddit search, live Reddit threads and Instagram media need Copper running with its `copper` CLI on `PATH` (`copper setup cli`). `rsrc` opens its own background tabs there and closes them when it is done; the tab you are looking at is never touched. `RSRC_COPPER_BIN` names another `copper` executable.
 
 Then give your agent the [skill](skills/research-sources/SKILL.md), which says which command answers which question and what to do on each error:
 
 ```sh
-npx skills add SamuelZ12/research-sources
+npx skills add astherath/research-sources
 ```
 
 Claude Code and Codex can also install it as a plugin:
 
 ```sh
-claude plugin marketplace add SamuelZ12/research-sources && claude plugin install research-sources@research-sources
-codex plugin marketplace add SamuelZ12/research-sources && codex plugin add research-sources@research-sources
+claude plugin marketplace add astherath/research-sources && claude plugin install research-sources@research-sources
+codex plugin marketplace add astherath/research-sources && codex plugin add research-sources@research-sources
 ```
 
 Otherwise, copy the `skills/research-sources` folder into the folder your agent loads skills from. Then ask something like "What is Hacker News saying about Claude Code this month?"
@@ -49,33 +53,33 @@ Otherwise, copy the `skills/research-sources` folder into the folder your agent 
 
 | Source | Commands | Extra setup |
 |---|---|---|
-| X | `x read`, `x thread`, `x replies`, `x timeline`, `x search` | [Your own X session](docs/x-session.md), for `x search` only |
-| Reddit | `reddit read`, `reddit search` | [Ego Lite](https://lite.ego.app/), for search and live threads. Without it, `reddit read` uses the public [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archive |
+| X | `x read`, `x thread`, `x replies`, `x timeline`, `x search` | [Your own X session](docs/x-session.md) in Copper, for `x search` only |
+| Reddit | `reddit read`, `reddit search` | Copper, for search and live threads. Without it, `reddit read` uses the public [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archive |
 | Hacker News | `hn search`, `hn read` | None |
 | YouTube | `youtube search`, `youtube read` (details and transcript) | `yt-dlp`, and `deno` for `youtube read` and `check youtube` |
 | LinkedIn | `linkedin read` (public post and comments), `linkedin profile` (public profile summary) | None |
-| Instagram | `instagram read` (public posts and reels, with optional media downloads) | [Ego Lite](https://lite.ego.app/), and `curl` for downloads |
+| Instagram | `instagram read` (public posts and reels, with optional media downloads) | Copper, and `curl` for downloads |
 | App Store | `appstore search`, `appstore read` (listing and reviews) | None |
 
 Each command starts with `rsrc`, and `--help` lists its flags. On a Mac with Homebrew, `brew install yt-dlp deno` covers YouTube. X and Reddit commands can act as your own account, so keep their volume low. The [source reference](docs/sources.md) has the full syntax and what each source returns and omits.
 
 ## How it works
 
-`rsrc` has no scraper farm, proxy or API key. Each command either asks a public service or loads a page in your own browser.
+`rsrc` has no scraper farm, proxy or API key. Each command either asks a public service or loads a page in a background tab of your own Copper browser.
 
 | Source | Where the data comes from | Uses your account |
 |---|---|---|
 | X posts, threads, replies | [FxTwitter](https://github.com/FxEmbed/FxEmbed), a public service that serves X posts as JSON | No |
-| X search, X timeline | X itself, as the account signed in to Ego Lite, a cookie pair or Chrome. A timeline falls back to FxTwitter when no session is set up | Yes |
-| Reddit search, live threads | reddit.com pages loaded in a background tab of Ego Lite | Yes, if Ego Lite is signed in to Reddit |
-| Reddit threads without Ego Lite | The public [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archive. No request goes to Reddit | No |
+| X search, X timeline | X itself, as the account signed in to Copper, or a cookie pair. A timeline falls back to FxTwitter when no session is set up | Yes |
+| Reddit search, live threads | reddit.com pages loaded in a background tab of Copper | Yes, if Copper is signed in to Reddit |
+| Reddit threads without Copper | The public [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archive. No request goes to Reddit | No |
 | Hacker News | The public Algolia HN API | No |
 | YouTube | `yt-dlp` on your machine | No |
 | LinkedIn | One HTTPS request for the public post or profile page, with no cookies | No |
-| Instagram | Instagram's public post metadata and [FastDL](https://fastdl.app/) in an Ego Lite task space | No Instagram account |
+| Instagram | Instagram's public post metadata and [FastDL](https://fastdl.app/) in a background Copper tab | No Instagram account |
 | App Store | Apple's public storefront and review feed | No |
 
-**Can it get my account limited or banned?** Only the rows marked "Yes" touch an account, and there the risk is real: X and Reddit restrict automated access, and they see those requests as you. `rsrc` keeps the volume small. A search is capped at 25 requests and a timeline at five. On a rate limit, a login wall or a verification page it stops with an error and does not retry or switch routes. If you would rather not take the risk, use only the commands that need no account.
+**Can it get my account limited or banned?** Only the rows marked "Yes" touch an account, and there the risk is real: X and Reddit restrict automated access, and they see those requests as you. `rsrc` keeps the volume small. A search is capped at 25 requests and a timeline at five. On a rate limit, a login wall or a verification page it stops with an error and does not retry or switch routes; complete a verification yourself in Copper. If you would rather not take the risk, use only the commands that need no account.
 
 ## Output
 

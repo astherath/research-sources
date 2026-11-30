@@ -18,8 +18,8 @@ HTTP_COMMANDS = {
 }
 NOT_HTTP = {
     x: "FxTwitter's 403 and 404 carry post states, and the signed routes report 401 and 403 as auth_failed",
-    reddit: "pages load in Ego; the one HTTP request reads a share-link redirect",
-    instagram: "reads an HTML post preview and loads media in Ego",
+    reddit: "pages load in Copper; the one HTTP request reads a share-link redirect",
+    instagram: "reads an HTML post preview and loads media in Copper",
     youtube: "yt-dlp runs as a subprocess",
     check: "runs the probes of the other channels",
 }
@@ -71,8 +71,8 @@ def test_x_thread_stops_on_a_rate_limit(run_x):
 CAPPED_COMMANDS = {
     ("x", "search"): ["x", "search", "q", "--backend", "fxtwitter"],
     ("x", "search", "x-graphql"): ["x", "search", "q", "--backend", "x-graphql"],
-    ("x", "search", "x-chrome"): ["x", "search", "q", "--backend", "x-chrome"],
-    ("x", "timeline", "x-chrome"): ["x", "timeline", "jack", "--backend", "x-chrome"],
+    ("x", "search", "x-copper"): ["x", "search", "q", "--backend", "x-copper"],
+    ("x", "timeline", "x-copper"): ["x", "timeline", "jack", "--backend", "x-copper"],
     ("x", "timeline"): ["x", "timeline", "jack", "--backend", "fxtwitter"],
     ("x", "timeline", "x-graphql"): ["x", "timeline", "jack", "--backend", "x-graphql"],
     ("appstore", "read"): ["appstore", "read", "874139669"],

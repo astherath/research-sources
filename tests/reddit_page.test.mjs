@@ -5,42 +5,54 @@ import { runInNewContext } from "node:vm";
 
 const source = readFileSync(new URL("../src/rsrc/channels/reddit_page.js", import.meta.url), "utf8");
 const states = JSON.parse(readFileSync(new URL("./fixtures/reddit_read_states.json", import.meta.url)));
+const fixture = JSON.parse(readFileSync(new URL("./fixtures/reddit_best_comments.json", import.meta.url)));
+// Public attributes and text excerpts from the first four Best roots of r/ClaudeAI 1xzcsdg.
+const pinnedThread = JSON.parse(readFileSync(new URL("./fixtures/reddit_pinned_comments.json", import.meta.url)));
 
-test("wait for the post or the rendered 404 document", async () => {
-  const page = {
-    async goto() {},
-    async evaluate() { return {}; },
-    async waitForFunction(ready, arg, options) {
-      assert.equal(options.timeout, 15000);
-      for (const [status, heading, visiblePost, expected] of [
-        [200, "", false, false], // A real thread can still be loading.
-        [200, states.missing.page_text, false, false],
-        [404, "", false, false], // The status can precede the error document.
-        [404, states.private.community_gate, false, false],
-        [404, states.banned.community_gate, false, false],
-        [403, "Log in to continue", false, false],
-        [404, states.missing.page_text, false, true],
-        [200, "", true, true],
-      ]) {
-        document.querySelector = (selector) => selector === "h1" ? { innerText: heading } :
-          visiblePost && selector === "shreddit-post" ? { getClientRects: () => [{}] } : null;
-        performance.getEntriesByType = () => [{ responseStatus: status }];
-        observations.push([Boolean(ready()), expected]);
-      }
-    },
+// The page functions in a context of their own, as rsrc runs them in a Copper tab. Time is fake:
+// each pause advances `clock.now` by its length and runs at once, and `onPause` sees every pause.
+function load(globals, onPause = () => {}) {
+  const clock = { now: 0, pauses: 0 };
+  const context = {
+    performance: { getEntriesByType: () => [] }, location: { href: "https://www.reddit.com/x", pathname: "/x" },
+    window: { scrollTo() {} },
+    ...globals,
+    Date: { now: () => clock.now },
+    setTimeout: (resolve, ms) => { clock.now += ms; clock.pauses++; onPause(context, clock); resolve(); },
   };
-  const document = {}, performance = {}, observations = [];
-  const task = { page: () => page, async finish() {} };
-  await runInNewContext(`(async () => { ${source} })()`, {
-    document, performance, INPUT: { action: "read" }, taskSpace: () => task, console: { log() {} },
-  });
-  assert.equal(observations.length, 8);
-  for (const [actual, expected] of observations) assert.equal(actual, expected);
+  const inner = runInNewContext(`${source}\n;({ loadPage, previewThread, threadReady, readThread })`, context);
+  // Copper hands results back as JSON, so they arrive as plain values of this realm.
+  const api = Object.fromEntries(Object.entries(inner).map(([name, fn]) => [name, (...args) => {
+    const value = fn(...args);
+    const clone = v => v === undefined ? v : JSON.parse(JSON.stringify(v));
+    return value && typeof value.then === "function" ? Promise.resolve(value).then(clone) : clone(value);
+  }]));
+  return { api, clock, context };
+}
+
+test("a thread is ready on its post or on the rendered 404 document", () => {
+  const document = {}, performance = {};
+  const { api } = load({ document, performance });
+  for (const [status, heading, visiblePost, expected] of [
+    [200, "", false, false], // A real thread can still be loading.
+    [200, states.missing.page_text, false, false],
+    [404, "", false, false], // The status can precede the error document.
+    [404, states.private.community_gate, false, false],
+    [404, states.banned.community_gate, false, false],
+    [403, "Log in to continue", false, false],
+    [404, states.missing.page_text, false, true],
+    [undefined, states.missing.page_text, false, true], // WebKit (Copper) reports no status
+    [undefined, "", false, false],
+    [200, "", true, true],
+  ]) {
+    document.querySelector = (selector) => selector === "h1" ? { innerText: heading } :
+      visiblePost && selector === "shreddit-post" ? { getClientRects: () => [{}] } : null;
+    performance.getEntriesByType = () => [{ responseStatus: status }];
+    assert.equal(Boolean(api.threadReady()), expected, JSON.stringify([status, heading, visiblePost]));
+  }
 });
 
-const fixture = JSON.parse(readFileSync(new URL("./fixtures/reddit_best_comments.json", import.meta.url)));
-
-test("a visible post does not release a still-rendering focused comment", async () => {
+test("a visible post does not release a still-rendering focused comment", () => {
   const focused = JSON.parse(readFileSync(new URL("./fixtures/reddit_comment_read.json", import.meta.url))).focused;
   const [, comment, unrelated] = focused.comments;
   const id = comment.attrs.thingid;
@@ -63,124 +75,70 @@ test("a visible post does not release a still-rendering focused comment", async 
       return null;
     },
   };
-  const seen = [];
-  const page = {
-    async goto() {},
-    async evaluate() { return {}; },
-    async waitForFunction(ready, arg) {
-      seen.push(Boolean(ready(arg)));
-      rendered = comment;
-      seen.push(Boolean(ready(arg)));
-      bodyText = "  ";
-      seen.push(Boolean(ready(arg)));
-      bodyText = comment.text;
-      seen.push(Boolean(ready(arg)));
-    },
-  };
-  await runInNewContext(`(async () => { ${source} })()`, {
-    document, performance: { getEntriesByType: () => [{ responseStatus: 200 }] },
-    INPUT: { action: "read", comment: id }, console: { log() {} },
-    taskSpace: () => ({ page: () => page, async finish() {} }),
-  });
+  const { api } = load({ document, performance: { getEntriesByType: () => [{ responseStatus: 200 }] } });
+  const seen = [Boolean(api.threadReady(id))];
+  rendered = comment;
+  seen.push(Boolean(api.threadReady(id)));
+  bodyText = "  ";
+  seen.push(Boolean(api.threadReady(id)));
+  bodyText = comment.text;
+  seen.push(Boolean(api.threadReady(id)));
   assert.deepEqual(seen, [false, false, false, true]);
 });
 
 for (const tree of [true, false]) {
-  test(`a focused read reports whether the comment section rendered (${tree})`, async () => {
-    let printed;
+  test(`a focused read waits 15 s, then reports whether the comment section rendered (${tree})`, async () => {
     const document = {
+      title: "", body: { innerText: "" },
       querySelector: selector => {
-        if (selector === "shreddit-post") return { getClientRects: () => [{}] };
+        if (selector === "shreddit-post") {
+          return { getClientRects: () => [{}], getAttribute: () => null, hasAttribute: () => false,
+                   querySelectorAll: () => [] };
+        }
         return selector === "shreddit-comment-tree" && tree ? {} : null;
       },
       querySelectorAll: () => [],
     };
-    const page = {
-      async goto() {},
-      async evaluate(fn, arg) {
-        const source = String(fn);
-        // readThread and pageState touch more of the page than this replay provides.
-        return source.includes("shreddit-comment-tree") ? fn(arg) : {};
-      },
-      async waitForFunction() { throw new Error("Timeout 15000ms exceeded"); },
-    };
-    await runInNewContext(`(async () => { ${source} })()`, {
-      document, performance: { getEntriesByType: () => [{ responseStatus: 200 }] },
-      INPUT: { action: "read", comment: "t1_zzzzzzz" }, console: { log(line) { printed = line; } },
-      taskSpace: () => ({ page: () => page, async finish() {} }),
-    });
-    assert.equal(JSON.parse(printed.slice("RSRC_REDDIT ".length)).comment_tree, tree);
+    const { api, clock } = load({ document, performance: { getEntriesByType: () => [{ responseStatus: 200 }] } });
+    const out = await api.loadPage({ action: "read", comment: "t1_zzzzzzz", attrs: { post: ["id"], comment: [] } });
+    assert.equal(out.comment_tree, tree);
+    assert.ok(clock.now >= 15000 && clock.now < 15200);
   });
 }
 
 test("a focused read fails when the wait for the comment breaks for a reason other than time", async () => {
-  const page = {
-    async goto() {},
-    async evaluate() { return {}; },
-    async waitForFunction() { throw new Error("Execution context was destroyed"); },
+  const document = { querySelector() { throw new Error("Execution context was destroyed"); } };
+  const { api } = load({ document, performance: { getEntriesByType: () => [{ responseStatus: 200 }] } });
+  await assert.rejects(api.loadPage({ action: "read", comment: "t1_lq6bsnz" }), /Execution context was destroyed/);
+});
+
+test("a search scrolls for more results until the limit, then stops when none come", async () => {
+  const unit = n => ({
+    closest: () => null,
+    querySelectorAll: () => [{ getAttribute: () => JSON.stringify({ post: { id: "t3_" + n } }) }],
+    querySelector: () => null, getAttribute: () => null,
+  });
+  let shown = 2;
+  const scrolls = [];
+  const document = {
+    title: "q - Reddit Search", body: { innerText: "", scrollHeight: 900 },
+    querySelector: selector => selector.includes("search-results-page-tabs") ? {} : null,
+    querySelectorAll: selector => selector === '[data-testid="sdui-post-unit"]'
+      ? Array.from({ length: shown }, (_, i) => unit(i)) : [],
   };
-  let finished = false;
-  await assert.rejects(runInNewContext(`(async () => { ${source} })()`, {
-    document: {}, performance: { getEntriesByType: () => [{ responseStatus: 200 }] },
-    INPUT: { action: "read", comment: "t1_lq6bsnz" }, console: { log() {} },
-    taskSpace: () => ({ page: () => page, async finish() { finished = true; } }),
-  }), /Execution context was destroyed/);
-  assert.equal(finished, true);
-});
-
-async function batchReplay(responses, delays, clock = Date, attrs = {}) {
-  const requests = [], completes = [], closed = [];
-  const pages = responses.map((response, index) => ({
-    async evaluate(fn, url) { requests.push(url); },
-    async cdp(method, params) {
-      await new Promise(resolve => setTimeout(resolve, delays[index]));
-      if (response instanceof Error) throw response;
-      if (typeof response === "function") return { result: { value: response(params.expression) } };
-      completes.push(index);
-      return { result: { value: { url: String(index), status: 200, title: "", page_text: "", ...response } } };
-    },
-  }));
-  let next = 1;
-  const task = { page: () => pages[0], newPage: async () => pages[next++], finish: async () => closed.push(next) };
-  const urls = pages.map((_, i) => String(i));
-  let result;
-  await runInNewContext(`(async () => { ${source} })()`, {
-    INPUT: { action: "batch", urls, attrs, block_markers: ["log in to continue"], rate_markers: [] },
-    taskSpace: async () => task, Date: clock, setTimeout,
-    console: { log: line => { result = JSON.parse(line.slice("RSRC_REDDIT ".length)); } },
-  });
-  assert.deepEqual(requests, urls);
-  assert.deepEqual(closed, [urls.length]);
-  return { result, completes };
-}
-
-test("parallel pages retain their request slot when the last thread finishes first", async () => {
-  const other = { ...fixture, post: { attrs: { id: "t3_other" } } };
-  const { result, completes } = await batchReplay([fixture, other], [10, 0]);
-  assert.deepEqual(completes, [1, 0]);
-  assert.deepEqual(result.rows.map(row => row.page.post.attrs.id), [fixture.post.attrs.id, "t3_other"]);
-});
-
-for (const wall of [{ status: 429 }, { status: 403 }, { login_wall: true },
-                    { page_text: "Log in to continue" }]) {
-  test("a stop keeps only completed groups and closes the whole space: " + JSON.stringify(wall), async () => {
-    const { result } = await batchReplay([wall, fixture, fixture], [5, 25, 0]);
-    assert.equal(result.loads, 3);
-    assert.ok(result.rows[0].page);
-    assert.deepEqual(result.rows[1], { cancelled: true });
-    assert.equal(result.rows[2].page.post.attrs.id, fixture.post.attrs.id);
-  });
-}
-
-test("a slow navigation can time out without discarding another thread", async () => {
-  const { result } = await batchReplay([new Error("navigation timed out"), fixture], [8, 0]);
-  assert.equal(result.rows[0].error, "timeout");
-  assert.equal(result.rows[1].page.post.attrs.id, fixture.post.attrs.id);
+  const window = { scrollTo: (x, y) => { scrolls.push(y); if (scrolls.length === 1) shown = 4; } };
+  const { api } = load({ document, window });
+  const out = await api.loadPage({ action: "search", limit: 10, max_scrolls: 4 });
+  assert.equal(out.posts.length, 4);
+  assert.equal(out.loads, 2);
+  assert.deepEqual(scrolls, [900, 900]);
+  assert.equal(out.search_page, true);
 });
 
 function threadDocument(count, rows) {
   const node = (attrs, text, badges = []) => {
     const el = {
+      getClientRects: () => [{}],
       getAttribute: key => attrs[key] ?? null,
       hasAttribute: key => key in attrs,
       querySelectorAll(selector) {
@@ -204,23 +162,21 @@ function threadDocument(count, rows) {
   };
 }
 
-function snapshot(expression, count, rows) {
-  return runInNewContext(expression, {
-    document: threadDocument(count, rows), location: { href: "https://www.reddit.com/comments/1y0zet7", pathname: "/comments/1y0zet7" },
-    performance: { getEntriesByType: () => [{ responseStatus: 200 }] },
-  });
-}
+const PREVIEW = { block_markers: ["log in to continue"], rate_markers: [],
+                  attrs: { preview: true, post: ["id", "comment-count"], comment: ["thingid", "postid", "depth"] } };
 
+// One batch thread through previewThread: frame N is the document the Nth look at the page sees.
 async function replayTree(count, frames, tick = 100) {
-  let calls = 0;
-  const attrs = { preview: true, post: ["id", "comment-count"], comment: ["thingid", "postid", "depth"] };
-  const read = expression => {
-    const frame = frames[Math.min(calls++, frames.length - 1)];
-    return snapshot(expression, count, frame);
-  };
-  const clock = { now: () => calls * tick };
-  const { result } = await batchReplay([read], [0], clock, attrs);
-  return { page: result.rows[0].page, calls };
+  const { api, clock } = load({
+    document: threadDocument(count, frames[0]),
+    location: { href: "https://www.reddit.com/comments/1y0zet7", pathname: "/comments/1y0zet7" },
+    performance: { getEntriesByType: () => [{ responseStatus: 200 }] },
+  }, (context, time) => {
+    time.now = time.pauses * tick;
+    context.document = threadDocument(count, frames[Math.min(time.pauses, frames.length - 1)]);
+  });
+  const result = await api.previewThread(PREVIEW);
+  return { page: result.page, wall: result.wall, calls: clock.pauses + 1 };
 }
 
 test("the first readable root does not release a still-rendering thread", async () => {
@@ -229,6 +185,7 @@ test("the first readable root does not release a still-rendering thread", async 
   assert.equal(result.calls, 3);
   assert.deepEqual(result.page.comments.map(c => c.text), comments.map(c => c.text));
   assert.equal(result.page.shortfall, undefined);
+  assert.equal(result.wall, false);
 });
 
 test("two of two finishes immediately; nested replies count only towards completeness", async () => {
@@ -263,9 +220,6 @@ test("a rendered root with an unpopulated body is not evidence of a complete tre
   assert.equal(page.comments.length, 3);
 });
 
-// Public attributes and text excerpts from the first four Best roots of r/ClaudeAI 1xzcsdg.
-const pinnedThread = JSON.parse(readFileSync(new URL("./fixtures/reddit_pinned_comments.json", import.meta.url)));
-
 test("a pin cannot release the preview while the third unpinned root is loading", async () => {
   const rows = pinnedThread.comments;
   const { page, calls } = await replayTree(90, [rows.slice(0, 3), rows]);
@@ -293,43 +247,34 @@ test("a human pin is omitted, an unpinned moderator and parent of a pin are elig
   assert.equal(page.skipped_pinned, 1);
 });
 
+for (const [name, globals] of [
+  ["a refusal status", { performance: { getEntriesByType: () => [{ responseStatus: 429 }] } }],
+  ["a login wall in the text", { document: { title: "", body: { innerText: "Log in to continue" },
+                                             querySelector: () => null, querySelectorAll: () => [] } }],
+]) {
+  test(`a thread behind ${name} is a wall that stops the batch`, async () => {
+    const { api } = load({ document: threadDocument(0, []), ...globals });
+    const result = await api.previewThread(PREVIEW);
+    assert.equal(result.wall, true);
+  });
+}
+
+test("a thread that never renders gives up after 30 s", async () => {
+  const document = { title: "", body: { innerText: "" }, querySelector: () => null, querySelectorAll: () => [] };
+  const { api, clock } = load({ document });
+  await assert.rejects(api.previewThread(PREVIEW), /thread timed out/);
+  assert.ok(clock.now >= 15000 && clock.now <= 30100);
+});
+
 test("thread read keeps the pinned record in place with its moderator attribute", async () => {
   const rows = pinnedThread.comments;
-  const page = { async goto() {}, async waitForFunction() {}, evaluate: fn => fn(input.attrs) };
   const input = { action: "read", attrs: { post: ["id"], comment: ["thingid", "is-mod-distinguished"] } };
-  let result;
-  await runInNewContext(`(async () => { ${source} })()`, {
-    INPUT: input, taskSpace: () => ({ page: () => page, finish: async () => {} }),
-    document: threadDocument(rows.length, rows), performance: { getEntriesByType: () => [] },
-    location: { pathname: "/comments/1xzcsdg" },
-    console: { log: line => { result = JSON.parse(line.slice("RSRC_REDDIT ".length)); } },
+  const { api } = load({
+    document: threadDocument(rows.length, rows), location: { pathname: "/comments/1xzcsdg" },
   });
+  const result = await api.loadPage(input);
   assert.deepEqual(result.comments.map(c => c.text), rows.map(c => c.text));
   assert.equal(result.comments[0].pinned, true);
   assert.equal(result.comments[0].attrs["is-mod-distinguished"], "");
   assert.equal(result.comments[1].pinned, undefined);
-});
-
-const cleanup = readFileSync(new URL("../src/rsrc/channels/reddit_cleanup.js", import.meta.url), "utf8");
-
-async function abandon(spaces) {
-  const opened = [], finished = [];
-  await runInNewContext(`(async () => { ${cleanup} })()`, {
-    INPUT: { space: "rsrc reddit 1-2" },
-    listTaskSpaces: async () => spaces,
-    taskSpace: async (key) => {
-      opened.push(key);
-      return { async finish(options) { finished.push([key, options]); } };
-    },
-  });
-  return JSON.parse(JSON.stringify({ opened, finished }));
-}
-
-test("cleanup finishes only the command's own space and never opens one", async () => {
-  const mine = { id: "s-agent", name: "rsrc reddit 1-2", ownership: "agent" };
-  const users = { id: "s-user", name: "rsrc reddit 1-2", ownership: "user" };
-  const other = { id: "s-other", name: "rsrc reddit 3-4", ownership: "agent" };
-  assert.deepEqual(await abandon([users, other, mine]),
-    { opened: ["s-agent"], finished: [["s-agent", { keep: [] }]] });
-  assert.deepEqual(await abandon([users, other]), { opened: [], finished: [] });
 });

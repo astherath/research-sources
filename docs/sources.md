@@ -6,8 +6,8 @@ This page has the full command syntax, what each source needs, and what each sou
 
 | Channel | Commands |
 |---|---|
-| X | `rsrc x connect [--cdp ENDPOINT]`, `rsrc x search QUERY [--since YYYY-MM-DD] [--limit N] [--backend BACKEND]`, `rsrc x read URL_OR_ID [URL_OR_ID …]`, `rsrc x thread URL_OR_ID`, `rsrc x replies URL_OR_ID`, `rsrc x timeline HANDLE_OR_URL [--backend BACKEND] [--max-requests N]` (profile and newest posts) |
-| Reddit | `rsrc reddit search QUERY [--with-comments [N]]`, `rsrc reddit read URL_OR_ID [--backend ego-browser\|arctic-shift]` |
+| X | `rsrc x search QUERY [--since YYYY-MM-DD] [--limit N] [--backend BACKEND]`, `rsrc x read URL_OR_ID [URL_OR_ID …]`, `rsrc x thread URL_OR_ID`, `rsrc x replies URL_OR_ID`, `rsrc x timeline HANDLE_OR_URL [--backend BACKEND] [--max-requests N]` (profile and newest posts) |
+| Reddit | `rsrc reddit search QUERY [--with-comments [N]]`, `rsrc reddit read URL_OR_ID [--backend copper\|arctic-shift]` |
 | Hacker News | `rsrc hn search QUERY`, `rsrc hn read URL_OR_ID [--comments N]` (up to 1000 comments) |
 | YouTube | `rsrc youtube search QUERY`, `rsrc youtube read URL_OR_ID` (details and transcript) |
 | App Store | `rsrc appstore search NAME [--country CC]`, `rsrc appstore read ID_OR_URL_OR_NAME [--country CC] [--sort helpful] [--limit N] [--max-requests N]` |
@@ -19,13 +19,15 @@ This page has the full command syntax, what each source needs, and what each sou
 
 | Channel | Needs |
 |---|---|
-| `x` | Nothing for public reads. Search with Ego Lite, a cookie pair, or Google Chrome (`rsrc x connect`, experimental) while public search is unavailable |
+| `x` | Nothing for public reads. Search with the X account signed in to Copper, or a cookie pair, while public search is unavailable |
 | `hn` | Nothing |
 | `youtube` | `yt-dlp`, installed with its `yt-dlp-ejs` scripts (Homebrew's `yt-dlp` has them). `youtube read` and `check youtube` also need `deno` 2.3.0 or newer |
 | `appstore` | Nothing. Apple's public storefront review feed can lag by a day or two |
 | `linkedin` | Nothing |
-| `instagram` | [Ego Lite](https://lite.ego.app/) running with `ego-browser` on PATH. `--download` also needs `curl` |
-| `reddit` | [Ego Lite](https://lite.ego.app/) running, with its `ego-browser` command on your `PATH`, for search, share links and live thread reads. Without it, `reddit read` uses the Arctic Shift archive and needs nothing |
+| `instagram` | Copper running with its `copper` CLI on `PATH`. `--download` also needs `curl` |
+| `reddit` | Copper running with its `copper` CLI on `PATH`, for search, share links and live thread reads. Without it, `reddit read` uses the Arctic Shift archive and needs nothing |
+
+Copper is the only browser `rsrc` drives. Each command that needs it opens background tabs of its own through the `copper` CLI (`copper setup cli` installs it; `RSRC_COPPER_BIN` names another one) and closes them when it ends, also on errors. It never reads, navigates or closes the tab you are looking at. Copper missing or not running is `config`.
 
 On a Mac with Homebrew: `brew install yt-dlp deno`.
 
@@ -35,7 +37,7 @@ Optional: [`vidscribe`](https://github.com/SamuelZ12/vidscribe) (Apple Silicon) 
 
 `rsrc check hn appstore` makes one request to each of the two channels. Read `meta.sources` for each outcome, even on exit 0.
 
-A bare `rsrc check` probes the default channels: a public LinkedIn post, HN's front page, Apple's app catalog, and YouTube metadata through `yt-dlp`. It checks X configuration and the local Ego Lite connection without visiting X or Reddit; without Ego Lite, it reads one archived Reddit thread from Arctic Shift instead. `--live-x` adds a public post read and, if configured in the search order, a FxTwitter search. `--live-reddit` adds one Reddit search page in Ego Lite.
+A bare `rsrc check` probes the default channels: a public LinkedIn post, HN's front page, Apple's app catalog, and YouTube metadata through `yt-dlp`. It checks X configuration and asks Copper whether it is running (`copper health`) without visiting X or Reddit; without Copper, it reads one archived Reddit thread from Arctic Shift instead. `--live-x` adds a public post read and, depending on the search order, one x.com page load in Copper that checks its X login, or one FxTwitter search. `--live-reddit` adds one Reddit search page in a background Copper tab.
 
 ## X
 
@@ -45,21 +47,21 @@ FxTwitter's search has failed since 2026-11-19, and FxTwitter's API specificatio
 
 `rsrc x thread` takes a status URL or post ID and returns the author's self-thread in order, starting with the first post. FxTwitter can return only part of a long thread. [X reference](../skills/research-sources/references/x.md#one-self-thread) explains how to check for more posts.
 
-On X search, `--limit` caps unique posts across all windows and `--per-window` caps each window (defaults to the total limit if given, otherwise 20). Timeline follows the search order with a shared budget of one to five requests (at least three for a browser timeline). With no explicit backend, a single route that fails setup before sending a request can fall back to FxTwitter. Signed-in records expand links where X supplies the destination. A confirmed missing post returns `not_found`, with the reason when available.
+On X search, `--limit` caps unique posts across all windows and `--per-window` caps each window (defaults to the total limit if given, otherwise 20). Timeline follows the search order with a shared budget of one to five requests (at least three for a Copper timeline). With no explicit backend, a single route that fails setup before sending a request can fall back to FxTwitter. Signed-in records expand links where X supplies the destination. A confirmed missing post returns `not_found`, with the reason when available.
 
 ## Reddit
 
-Reddit uses your Reddit account when Ego Lite is signed in. Keep account volume low.
+Reddit uses your Reddit account when Copper is signed in to Reddit. Keep account volume low.
 
 A share link costs one plain HTTP request to reddit.com outside the browser, without cookies.
 
 Reddit returns `not_found` for a missing thread and `blocked` for a private or banned community or a login wall. A removed post may still return its record and a removal notice in `meta.notes`.
 
-Add `--with-comments` after a search query for up to three readable top-level comments in Reddit's Best order on each of the first three threads. Pinned comments are skipped there and reported in `meta.notes`; `reddit read` keeps them with `raw.pinned: true`. Pass `--with-comments 5` for five threads, the maximum. The selected threads load concurrently in one Ego task space, one extra page load each. For short groups, `meta.notes` distinguishes a complete thread from a 15-second wait that expired.
+Add `--with-comments` after a search query for up to three readable top-level comments in Reddit's Best order on each of the first three threads. Pinned comments are skipped there and reported in `meta.notes`; `reddit read` keeps them with `raw.pinned: true`. Pass `--with-comments 5` for five threads, the maximum. The selected threads load concurrently, each in a background Copper tab of its own, one extra page load each. For short groups, `meta.notes` distinguishes a complete thread from a 15-second wait that expired.
 
-`rsrc reddit read` uses Ego Lite when `ego-browser` is on your `PATH`, and the [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archive otherwise or with `--backend arctic-shift`. An archive thread read sends up to two requests to `arctic-shift.photon-reddit.com` and none to Reddit. It returns the post, then up to 200 archived comments ranked by archived score. Scores and comment counts are the archive's snapshot; `meta.notes` gives the capture time and how many comments the archive supplied. Content the archive marks deleted or removed is shown as a placeholder. On both routes, post and comment text is Markdown with link and image addresses, and a post's gallery images, image, video or link address comes first. Search and `/s/` share links need Ego Lite. The archive sets its rate limits by load and makes no uptime promise.
+`rsrc reddit read` uses Copper when it is running, and the [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift) archive otherwise or with `--backend arctic-shift`. An archive thread read sends up to two requests to `arctic-shift.photon-reddit.com` and none to Reddit. It returns the post, then up to 200 archived comments ranked by archived score. Scores and comment counts are the archive's snapshot; `meta.notes` gives the capture time and how many comments the archive supplied. Content the archive marks deleted or removed is shown as a placeholder. On both routes, post and comment text is Markdown with link and image addresses, and a post's gallery images, image, video or link address comes first. Search and `/s/` share links need Copper. The archive sets its rate limits by load and makes no uptime promise.
 
-A comment permalink makes `reddit read` return the post and the linked comment first. Ego Lite includes ancestors and replies shown on the permalink page. Arctic Shift includes archived replies and can spend one extra request checking an empty branch. The linked comment has `raw.linked: true` and is included even with `--comments 0`.
+A comment permalink makes `reddit read` return the post and the linked comment first. Copper includes ancestors and replies shown on the permalink page. Arctic Shift includes archived replies and can spend one extra request checking an empty branch. The linked comment has `raw.linked: true` and is included even with `--comments 0`.
 
 ## YouTube
 
@@ -73,7 +75,7 @@ Read an iOS or Mac app by ID or URL to get the listing followed by written revie
 
 ## Instagram
 
-`rsrc instagram read URL [--download DIR]` reads a public photo post, carousel, or reel. It fetches the caption and author from Instagram, then submits the canonical post URL to FastDL in Ego Lite. No Instagram login is needed.
+`rsrc instagram read URL [--download DIR]` reads a public photo post, carousel, or reel. It fetches the caption and author from Instagram, then submits the canonical post URL to FastDL in a background Copper tab, which it closes afterwards. No Instagram login is needed.
 
 The item has a thumbnail and expiring links in `raw.media`. Use `--download DIR` to save the files and get a local `path` for each. See the limits and error behavior in the [Instagram reference](../skills/research-sources/references/instagram.md). Run `rsrc check instagram` to test the two services with a public post.
 

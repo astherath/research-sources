@@ -1,6 +1,6 @@
 # Reddit
 
-`reddit` loads real reddit.com pages in a background tab of your own Ego Lite browser. Ego Lite must be running. The commands act as the Reddit account signed in to Ego Lite when there is one, so keep volume low: per question, at most 3 searches and 5 thread reads.
+`reddit` loads real reddit.com pages in background tabs of the user's own Copper browser, and closes them afterwards. Copper must be running. The commands act as the Reddit account signed in to Copper when there is one, so keep volume low: per question, at most 3 searches and 5 thread reads.
 
 Cite thread or comment URLs from `items` only. A comment's `url` is its permalink.
 
@@ -8,7 +8,7 @@ Cite thread or comment URLs from `items` only. A comment's `url` is its permalin
 
 Search returns what Reddit's own search page shows: title, a snippet, score and comment count. It does not return full post bodies. Use `reddit read` for the full thread. Reddit can hide a score.
 
-For opinions from the leading search results, put `--with-comments` after the query. It spends one thread read on each of the first N hits (default 3, allowed 1 to 5), and the thread pages start together.
+For opinions from the leading search results, put `--with-comments` after the query. It spends one thread read on each of the first N hits (default 3, allowed 1 to 5), and the thread pages start together, each in its own tab.
 
 - Each search post (`raw.kind: post`) precedes up to three readable top-level comments (`raw.kind: comment`) in Reddit's Best order. Match `raw.attrs.postid` to the post ID.
 - A pinned comment is skipped and named in `meta.notes`.
@@ -26,13 +26,13 @@ Pass a comment's `url` to read the post, the linked comment, and its visible anc
 
 A missing or removed linked comment returns `not_found`, and one that had not rendered within 15 s returns `timeout`. Both keep the post in `items`. A post/comment mismatch returns `url_mismatch`.
 
-A share link (`reddit.com/r/…/s/…`) costs one extra request, which finds the post it leads to. When that request fails with `upstream_error`, open the link in Ego and pass the `/comments/` URL it lands on.
+A share link (`reddit.com/r/…/s/…`) costs one extra request, which finds the post it leads to. When that request fails with `upstream_error`, ask the user for the `/comments/` URL the link lands on, or pass the post ID.
 
 Missing threads return `not_found`. Private or banned communities and login walls return `blocked`. A removed thread can still have a post record. Check `meta.notes` for the removal notice.
 
-## Archive reads without Ego Lite
+## Archive reads without Copper
 
-When `ego-browser` is not installed, `reddit read` answers from the public Arctic Shift archive (`backend: arctic-shift`). Search and share links then return `config` or `usage`. `--backend arctic-shift` selects the archive on any machine and sends nothing to Reddit.
+When Copper is not running, `reddit read` answers from the public Arctic Shift archive (`backend: arctic-shift`). Search and share links then return `config` or `usage`. `--backend arctic-shift` selects the archive on any machine and sends nothing to Reddit.
 
 An archive answer is a snapshot. Before you quote a score or comment count, read `meta.notes` for the capture time and say the figure is as of then.
 
@@ -48,4 +48,5 @@ An archive answer is a snapshot. Before you quote a score or comment count, read
 ## Errors on Reddit
 
 - `upstream_error` whose message contains `markup may have changed` will not fix itself. Report it and do not rerun.
-- `upstream_error` whose message contains `is Ego Lite running?` or `ego-browser exited`: ask the user to open Ego Lite.
+- `config` saying Copper is not running or the copper CLI is missing: ask the user to open Copper (or run `copper setup cli`).
+- `upstream_error` saying the Copper tab rsrc opened is gone: Copper restarted or the tab was closed. Rerun once.

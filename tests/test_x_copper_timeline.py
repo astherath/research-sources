@@ -7,6 +7,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from fake_copper import FakeCopper
+from rsrc import cli, copper
 from rsrc.channels.x import browser
 from rsrc.http import TIMEOUT_S, urllib_transport
 
@@ -28,57 +30,74 @@ def expected_tweets():
     ]]
 
 
-@pytest.mark.parametrize("backend", ["x-browser", "x-graphql"])
-def test_login_selection_and_recorded_reposts(run_x, monkeypatch, backend):
+def copper_run(capsys, argv, fake, environ, transport=None):
+    def offline(*request):
+        pytest.fail(f"unexpected HTTP request {request[:2]}")
+    ctx = cli.Context(environ=environ, transport=transport or offline, runner=fake, sleep=lambda s: None)
+    code = cli.main(["x", *argv], ctx)
+    return code, json.loads(capsys.readouterr().out)
+
+
+def test_copper_timeline_and_recorded_reposts(capsys):
+    expected = expected_tweets()
+    profile = {"rest_id": "123", "core": {"screen_name": HANDLE}}
+    fake = FakeCopper(lambda tab, function, arg: {"account": profile, "tweets": expected, "requests": 3})
+    code, doc = copper_run(capsys, ["timeline", HANDLE], fake, {"RSRC_X_SEARCH": "x-copper"})
+    assert code == 0 and doc["backend"] == "x-copper"
+    assert doc["meta"]["attempts"][0]["requests"] == 3
+    config = fake.input()
+    assert (config["handle"], config["limit"], config["maxRequests"]) == (HANDLE, 20, 5)
+    assert set(config["ops"]) == {"UserByScreenName", "UserTweets"}
+    assert fake.tabs[0].url == "https://x.com/robots.txt" and fake.all_closed()
+    account, *posts = doc["items"]
+    assert account["id"] == profile["rest_id"] and account["author"] == HANDLE and account["source"] == "x-copper"
+    assert [p["id"] for p in posts] == [e["tweet"]["rest_id"] for e in expected]
+    assert posts[0]["raw"]["reposted_by"] == HANDLE and posts[0]["author"] != HANDLE
+    assert all(p["author"] == HANDLE for p in posts[1:])
+
+
+def test_cookie_pair_timeline_and_recorded_reposts(run_x):
     expected = expected_tweets()
     profile = {"rest_id": "123", "core": {"screen_name": HANDLE}}
     replies = [profile, recorded_page()]
     def transport(method, url, headers, body):
         assert method == "GET" and "cookie" in headers
         return 200, json.dumps({"data": {"user": {"result": replies.pop(0)}}}).encode()
-    def execute(script):
-        if script.startswith("const INPUT"):
-            data = {"account": profile, "tweets": expected, "requests": 3}
-            return ["RSRC_X " + json.dumps(data)]
-        assert "task.finish" in script
-        return []
-    monkeypatch.setattr(browser, "execute", execute)
-    config = {"RSRC_X_SEARCH": "x-browser"} if backend == "x-browser" else {"AUTH_TOKEN": "test", "CT0": "test"}
-    code, doc, _ = run_x(["timeline", HANDLE], transport, config)
-    assert code == 0 and doc["backend"] == backend
-    assert doc["meta"]["attempts"][0]["requests"] == (3 if backend == "x-browser" else 2)
-    account, *posts = doc["items"]
-    assert account["id"] == profile["rest_id"]
-    assert account["author"] == HANDLE
-    assert [p["id"] for p in posts] == [e["tweet"]["rest_id"] for e in expected]
-    assert posts[0]["raw"]["reposted_by"] == HANDLE and posts[0]["author"] != HANDLE
-    assert all(p["author"] == HANDLE for p in posts[1:])
-
-
-def test_browser_rate_limit_stops_before_fallback(run_x, monkeypatch):
-    monkeypatch.setattr(browser, "execute", lambda _: ['RSRC_X {"error":"rate_limited","requests":2}'])
-    def unexpected(*args):
-        pytest.fail("public fallback following rate limit")
-    code, doc, _ = run_x(["timeline", HANDLE], unexpected, {"RSRC_X_SEARCH": "x-browser"})
-    assert code == 1 and doc["error"]["code"] == "rate_limited"
+    code, doc, _ = run_x(["timeline", HANDLE], transport, {"AUTH_TOKEN": "test", "CT0": "test"})
+    assert code == 0 and doc["backend"] == "x-graphql"
     assert doc["meta"]["attempts"][0]["requests"] == 2
+    assert [p["id"] for p in doc["items"][1:]] == [e["tweet"]["rest_id"] for e in expected]
 
 
-def test_missing_browser_uses_public_timeline(run_x, monkeypatch):
-    def missing(_):
-        raise browser.CookieError("ego-browser unavailable")
-    monkeypatch.setattr(browser, "execute", missing)
+@pytest.mark.parametrize("fault", ["auth_failed", "rate_limited", "blocked"])
+def test_copper_page_failure_stops_before_fallback(capsys, fault):
+    fake = FakeCopper(lambda tab, function, arg: {"error": fault, "requests": 2})
+    code, doc = copper_run(capsys, ["timeline", HANDLE], fake, {"RSRC_X_SEARCH": "x-copper"})
+    assert code == 1 and doc["error"] == {"code": fault, "message": browser.MESSAGES[fault]}
+    assert [(a["backend"], a["requests"]) for a in doc["meta"]["attempts"]] == [("x-copper", 2)]
+    assert fake.all_closed()
+
+
+def test_copper_challenge_is_blocked_with_the_copper_remedy(capsys):
+    fake = FakeCopper(lambda tab, function, arg: {"error": "blocked", "challenge": True, "requests": 1})
+    code, doc = copper_run(capsys, ["timeline", HANDLE], fake, {"RSRC_X_SEARCH": "x-copper"})
+    assert code == 1 and doc["error"] == {"code": "blocked", "message": browser.MESSAGES["challenge"]}
+    assert fake.all_closed()
+
+
+def test_copper_down_uses_the_public_timeline(capsys):
     fixture = (FIXTURES / "x_fx_timeline.json").read_bytes()
-    code, doc, _ = run_x(["timeline", "mitchellh", "--limit", "2"], lambda *_: (200, fixture),
-                         {"RSRC_X_SEARCH": "x-browser"})
+    code, doc = copper_run(capsys, ["timeline", "mitchellh", "--limit", "2"], FakeCopper(missing=True),
+                           {"RSRC_X_SEARCH": "x-copper"}, transport=lambda *_: (200, fixture))
     assert code == 0 and doc["backend"] == "fxtwitter"
-    assert [(a["backend"], a["requests"]) for a in doc["meta"]["attempts"]] == [("x-browser", 0), ("fxtwitter", 1)]
+    assert [(a["backend"], a["requests"]) for a in doc["meta"]["attempts"]] == [("x-copper", 0), ("fxtwitter", 1)]
+    assert doc["meta"]["notes"][0] == copper.MISSING
 
 
-def test_too_small_browser_cap_never_navigates(run_x, monkeypatch):
-    monkeypatch.setattr(browser, "execute", lambda _: pytest.fail("browser started"))
-    code, doc, _ = run_x(["timeline", HANDLE, "--max-requests", "2", "--backend", "x-browser"], None)
-    assert code != 0 and doc["meta"]["attempts"][0]["requests"] == 0
+def test_too_small_copper_cap_never_opens_a_tab(capsys):
+    fake = FakeCopper()
+    code, doc = copper_run(capsys, ["timeline", HANDLE, "--max-requests", "2", "--backend", "x-copper"], fake, {})
+    assert code != 0 and doc["meta"]["attempts"][0]["requests"] == 0 and fake.argvs == []
 
 
 def test_direct_timeline_keeps_verified_posts_when_capped(run_x):

@@ -29,7 +29,7 @@ class Context:
     redirect: Callable = redirect_transport  # same signature; answers (status, Location) unfollowed
     runner: Callable = proc.run
     sleep: Callable = time.sleep
-    latest_release: Callable | None = None  # returns PyPI's newest version; None means no update check
+    latest_release: Callable | None = None  # returns the fork's newest version; None means no update check
 
 
 class UsageError(Exception):
@@ -72,7 +72,7 @@ def print_envelope(envelope: dict) -> None:
 
 
 def main(argv=None, ctx: Context | None = None) -> int:
-    ctx = ctx or Context(latest_release=update.pypi_latest)
+    ctx = ctx or Context(latest_release=update.fork_latest)
     argv = sys.argv[1:] if argv is None else argv
     try:
         args = build_parser().parse_args(argv)

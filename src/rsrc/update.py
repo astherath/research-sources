@@ -1,5 +1,8 @@
-"""Says when PyPI has a newer rsrc than the one running.
+"""Says when this fork's main branch has a newer rsrc than the one running.
 
+This fork (Copper for every browser read) is not on PyPI: PyPI's research-sources is upstream,
+and installing it would replace the fork. So the newest version is the one in the fork's
+pyproject.toml on GitHub, and the advice reinstalls from the fork's repository.
 One request a day at most, with the answer cached. A check that fails says nothing:
 it must never change a command's result or exit code."""
 
@@ -10,24 +13,27 @@ import shlex
 import subprocess
 import sys
 import time
+import tomllib
 from importlib import metadata
 from pathlib import Path
 
 from rsrc.http import HttpError, urllib_transport
 
 PACKAGE = "research-sources"
-URL = f"https://pypi.org/pypi/{PACKAGE}/json"
+REPOSITORY = "https://github.com/astherath/research-sources"
+SOURCE = f"git+{REPOSITORY}"
+URL = "https://raw.githubusercontent.com/astherath/research-sources/main/pyproject.toml"
 OPT_OUT = "RSRC_NO_UPDATE_CHECK"
 CHECK_EVERY_S = 24 * 60 * 60
 TIMEOUT_S = 2
 # The file an installer leaves at the top of the environment it made, and how that installer updates.
 INSTALLERS = (
-    ("uv-receipt.toml", f"To update, run: uv tool upgrade {PACKAGE}"),
-    ("pipx_metadata.json", f"To update, run: pipx upgrade {PACKAGE}"),
+    ("uv-receipt.toml", f"To update, run: uv tool install --force {SOURCE}"),
+    ("pipx_metadata.json", f"To update, run: pipx install --force {SOURCE}"),
 )
 UVX_CACHE = "archive-v0"  # uvx runs from an environment in this folder of uv's cache
-UVX = f"To use it, run rsrc as: uvx {PACKAGE}@latest"
-PIP = ("-m", "pip", "install", "--upgrade", PACKAGE)  # run with this Python: a bare `pip` may be another one's
+UVX = f"To use it, run rsrc as: uvx --from {SOURCE} rsrc"
+PIP = ("-m", "pip", "install", "--upgrade", SOURCE)  # run with this Python: a bare `pip` may be another one's
 FETCH_ERRORS = (OSError, http.client.HTTPException, HttpError, ValueError, LookupError, TypeError)
 
 
@@ -38,12 +44,16 @@ def installed() -> str:
         return "unknown"
 
 
-def pypi_latest() -> str:
-    headers = {"Accept": "application/json", "User-Agent": f"rsrc/{installed()}"}
+def fork_latest() -> str:
+    """The version in pyproject.toml on the fork's main branch."""
+    headers = {"Accept": "text/plain", "User-Agent": f"rsrc/{installed()}"}
     status, body = urllib_transport("GET", URL, headers, None, timeout=TIMEOUT_S)
     if status != 200:
-        raise HttpError(f"PyPI answered HTTP {status}")
-    return json.loads(body)["info"]["version"]
+        raise HttpError(f"GitHub answered HTTP {status}")
+    version = tomllib.loads(body.decode("utf-8"))["project"]["version"]
+    if not isinstance(version, str):
+        raise TypeError("pyproject.toml has no version string")
+    return version
 
 
 def cache_path(environ) -> Path:
@@ -64,7 +74,7 @@ def how_to_update(prefix: str = sys.prefix, python: str = sys.executable) -> str
 def note(environ, latest_release, **options) -> str | None:
     """The line for `meta.notes` when a newer release exists, else None.
 
-    `latest_release()` returns PyPI's newest version and is called only when the cached answer is
+    `latest_release()` returns the fork's newest version and is called only when the cached answer is
     over a day old. A failed call keeps the last known version and is not retried for a day."""
     if latest_release is None or environ.get(OPT_OUT):
         return None
@@ -96,18 +106,24 @@ def _note(environ, latest_release, *, version=None, now=time.time, prefix=sys.pr
     return f"rsrc {latest} is out and this is {version}. {how_to_update(prefix)}"
 
 
-def _release(version) -> tuple[int, ...] | None:
-    """A plain release such as 1.2.3 as numbers, so that 1.2 equals 1.2.0; None for anything else,
-    which is never compared."""
+def _release(version) -> tuple | None:
+    """A plain release such as 1.2.3, optionally with a local label such as +copper.1, as a sortable
+    key: 1.2 equals 1.2.0, and 0.2.0+copper.2 is newer than 0.2.0+copper.1, which is newer than
+    0.2.0. None for anything else (pre-releases, dev builds), which is never compared."""
     if not isinstance(version, str):
         return None
-    parts = version.split(".")
+    public, plus, local = version.partition("+")
+    parts = public.split(".")
     if not all(part.isascii() and part.isdigit() for part in parts):
         return None
     numbers = [int(part) for part in parts]
     while numbers and numbers[-1] == 0:
         numbers.pop()
-    return tuple(numbers)
+    labels = local.split(".") if plus else []
+    if not all(label.isascii() and label.isalnum() for label in labels):
+        return None
+    # PEP 440: a numeric local segment sorts after an alphanumeric one.
+    return tuple(numbers), tuple((1, int(label)) if label.isdigit() else (0, label.lower()) for label in labels)
 
 
 def _read(path: Path) -> dict:

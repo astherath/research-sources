@@ -2,7 +2,7 @@
 
 `rsrc instagram read URL [--download DIR]` reads a public Instagram post, carousel, or reel. It accepts Instagram links with `/p/`, `/reel/`, `/reels/`, `/tv/`, or `/video/` paths. A handle before `/p/` or `/reel/` is optional. The command drops tracking parameters.
 
-The command needs Ego Lite running with `ego-browser` on PATH. It reads Instagram's public preview, then sends the canonical post URL to the third-party FastDL site in a temporary Ego task space. You can stay signed out of Instagram. FastDL availability affects every read.
+The command needs Copper running with its `copper` CLI on PATH. It reads Instagram's public preview, then sends the canonical post URL to the third-party FastDL site in a background Copper tab of its own, which it closes afterwards. You can stay signed out of Instagram. FastDL availability affects every read.
 
 - The single item contains the shortcode, canonical URL, author handle, and public caption. The caption may be absent or shortened by Instagram.
 - `raw.thumbnail` contains Instagram's preview image when supplied. `raw.media` contains the video and image links FastDL supplied. The links expire.

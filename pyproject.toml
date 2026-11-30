@@ -1,6 +1,6 @@
 [project]
 name = "research-sources"
-version = "0.2.0"
+version = "0.2.0+copper.1"
 description = "Read-only research sources (X, Reddit, Hacker News, YouTube, LinkedIn and App Store reviews) for agents, as one JSON CLI"
 readme = "README.md"
 license = "MIT"
@@ -14,7 +14,7 @@ rsrc = "rsrc.cli:main"
 research-sources = "rsrc.cli:main"  # so `uvx research-sources` and `pipx run research-sources` work
 
 [project.urls]
-Repository = "https://github.com/SamuelZ12/research-sources"
+Repository = "https://github.com/astherath/research-sources"
 
 [dependency-groups]
 dev = ["pytest>=8"]

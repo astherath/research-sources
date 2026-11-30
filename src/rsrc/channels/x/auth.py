@@ -3,13 +3,10 @@
 Cookie values never appear in error messages.
 """
 
-import json
 import os
 import re
 import stat
 from pathlib import Path
-
-from rsrc import chrome
 
 
 KEYS = ("AUTH_TOKEN", "CT0")
@@ -51,56 +48,46 @@ def load_cookies(environ=os.environ, path=None) -> tuple[str, str]:
 
 
 FX_BACKEND = "fxtwitter"
-BACKENDS = (FX_BACKEND, "x-graphql", "x-browser", "x-chrome")
+COPPER_BACKEND = "x-copper"
+BACKENDS = (FX_BACKEND, "x-graphql", COPPER_BACKEND)
+RETIRED = ("x-browser", "x-chrome")
 
 
-def chrome_settings_path(environ):
-    return cookie_file(environ).with_name("x-chrome.json")
+def retired_message(name: str) -> str:
+    return (f"{name} was removed: this build routes browser work through Copper. Use {COPPER_BACKEND}, "
+            "with x.com signed in to Copper")
 
 
-def chrome_settings(environ):
-    try:
-        doc = json.loads(chrome_settings_path(environ).read_text(encoding="utf-8"))
-        if doc["backend"] == "x-chrome":
-            for key in ("managed_endpoint", "endpoint"):
-                if set(doc) == {"backend", key} and isinstance(doc[key], str):
-                    chrome.address(doc[key], "http")
-                    return doc[key], key == "managed_endpoint"
-    except FileNotFoundError:
-        return None
-    except (OSError, ValueError, KeyError, TypeError, chrome.ChromeError):
-        pass
-    raise CookieError("Invalid Chrome connection settings. Run rsrc x connect again.")
-
-
-def load_search_order(environ) -> tuple[str, ...]:
+def load_search_order(environ, copper_ready=None) -> tuple[str, ...]:
     """The backends a default `x search` tries, first to last: RSRC_X_SEARCH from the environment,
-    else from the cookie file. With no order, use a configured cookie pair or FxTwitter. A blank value counts as unset, like a cookie.
+    else from the cookie file. With no order: x-copper when `copper_ready()` says Copper answers,
+    else a configured cookie pair, else FxTwitter. A blank value counts as unset, like a cookie.
 
     RSRC_X_FALLBACK (the setting this replaced) is an error rather than ignored: ignoring it would
     silently turn a fallback off.
     """
     path = cookie_file(environ)
     override = environ.get("RSRC_X_SEARCH", "").strip()
-    if override == "x-chrome" or (not override and chrome_settings(environ)):
-        return ("x-chrome",)
     settings = _read_env_file(path) if path.exists() else {}
     if environ.get("RSRC_X_FALLBACK", "").strip() or settings.get("RSRC_X_FALLBACK"):
         raise CookieError("RSRC_X_FALLBACK was replaced: remove it and set RSRC_X_SEARCH=fxtwitter,x-graphql "
                           f"(in {path} or the environment)")
     value = override or settings.get("RSRC_X_SEARCH", "").strip()
     if not value:
+        if copper_ready is not None and copper_ready():
+            return (COPPER_BACKEND,)
         if any(environ.get(k, "").strip() or settings.get(k) for k in KEYS):
             load_cookies(environ, path)
             return ("x-graphql",)
         return (FX_BACKEND,)
     order = tuple(part.strip() for part in value.split(","))
-    if "x-chrome" in order and len(order) > 1:
-        raise CookieError("select x-chrome on its own to use Google Chrome")
-    if "x-browser" in order and len(order) > 1:
-        raise CookieError("select x-browser on its own to use your signed-in Ego Lite account")
+    for name in RETIRED:
+        if name in order:
+            raise CookieError("RSRC_X_SEARCH: " + retired_message(name))
+    if COPPER_BACKEND in order and len(order) > 1:
+        raise CookieError(f"select {COPPER_BACKEND} on its own to use the X account signed in to Copper")
     if any(backend not in BACKENDS for backend in order) or len(order) != len(set(order)):
-        raise CookieError("RSRC_X_SEARCH accepts x-browser or x-chrome alone, or fxtwitter and x-graphql in order, "
+        raise CookieError(f"RSRC_X_SEARCH accepts {COPPER_BACKEND} alone, or fxtwitter and x-graphql in order, "
                           "separated by commas with no duplicates or empty entries")
     return order
 

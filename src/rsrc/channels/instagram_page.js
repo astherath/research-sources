@@ -1,3 +1,7 @@
+// Page functions rsrc.channels.instagram runs in a background Copper tab of its own, which rsrc
+// opened on https://fastdl.app/en and waited for. `lookup(INPUT)` submits INPUT.url to FastDL
+// through the page's own form and returns the media links it shows, or the reason it shows none.
+
 function readState({ markers, wait }) {
   const visible = selector => [...document.querySelectorAll(selector)].filter(node =>
     node.getClientRects().length && getComputedStyle(node).visibility === "visible");
@@ -13,34 +17,40 @@ function readState({ markers, wait }) {
   return { links, message, blocked, status };
 }
 
-const isTimeout = error => /timed?\s*out|timeout/i.test(String(error));
+const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-const task = await taskSpace(INPUT.space);
-let state;
-try {
-  const page = task.page("p1");
-  const args = { markers: INPUT.block_markers };
-  await page.goto("https://fastdl.app/en", { timeout: 15000 });
-  state = await page.evaluate(readState, args);
-  if (!state.message && !state.blocked && ![401, 403, 429].includes(state.status)) {
-    const input = 'input[placeholder="Insert instagram link here"]';
-    await page.waitForSelector(input, { state: "visible", timeout: 10000 });
-    await page.fill(input, INPUT.url);
-    await page.click("loc=role:button[name='Download']");
-    let timedOut = false;
-    try {
-      await page.waitForFunction(readState, { ...args, wait: true }, { timeout: 20000 });
-    } catch (error) {
-      if (!isTimeout(error)) throw error;
-      timedOut = true;
-    }
-    state = await page.evaluate(readState, args);
-    if (timedOut) state.timed_out = true;
+// `test()` every 100 ms until it returns something truthy, or null after `timeout` ms.
+async function waitUntil(test, timeout) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    const value = test();
+    if (value) return value;
+    if (Date.now() >= end) return null;
+    await pause(100);
   }
-} catch (error) {
-  if (!isTimeout(error)) throw error;
-  state = { links: [], timed_out: true };
-} finally {
-  await task.finish({ keep: [] });
 }
-console.log("RSRC_INSTAGRAM " + JSON.stringify(state));
+
+const shown = node => node && node.getClientRects().length && getComputedStyle(node).visibility === "visible";
+
+async function lookup(INPUT) {
+  const args = { markers: INPUT.block_markers };
+  let state = readState(args);
+  if (state.message || state.blocked || [401, 403, 429].includes(state.status)) return state;
+  const input = await waitUntil(() => {
+    const node = document.querySelector('input[placeholder="Insert instagram link here"]');
+    return shown(node) ? node : null;
+  }, 10000);
+  if (!input) return { links: [], timed_out: true };
+  // The form listens for input events: set the value as typing would, then submit with its button.
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, INPUT.url);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  input.dispatchEvent(new Event("change", { bubbles: true }));
+  const button = [...(input.form || document).querySelectorAll("button")]
+    .find(node => shown(node) && node.innerText.trim().toLowerCase() === "download");
+  if (!button) throw new Error("FastDL shows no Download button");
+  button.click();
+  const done = await waitUntil(() => readState({ ...args, wait: true }), 20000);
+  state = readState(args);
+  if (!done) state.timed_out = true;
+  return state;
+}

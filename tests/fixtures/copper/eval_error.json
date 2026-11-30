@@ -1,0 +1,9 @@
+{
+  "content": [
+    {
+      "text": "JavaScript: Error: boom",
+      "type": "text"
+    }
+  ],
+  "isError": true
+}

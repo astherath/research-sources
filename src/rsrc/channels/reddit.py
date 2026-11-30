@@ -1,45 +1,38 @@
-"""`rsrc reddit`: search and threads, read from real pages in a background Ego tab.
+"""`rsrc reddit`: search and threads, read from real pages in background Copper tabs.
 
 Reddit blocks every non-browser client, with or without a login cookie (and in-page `fetch()`
 of its JSON and fragment endpoints), with "You've been blocked by network security" (tested
-2026-11-06), so each command runs `reddit_page.js` through `ego-browser nodejs`: one page load
-in a throwaway task space, fields copied out of the DOM, one `RSRC_REDDIT <json>` line back.
-This module maps that JSON.
+2026-11-06), so each command opens the page in a background Copper tab of its own, runs
+`reddit_page.js` there to copy fields out of the DOM, and closes the tab. This module maps that JSON.
 
 A share link (`/r/<sub>/s/<code>`) names no post, so `read` first asks reddit.com where it leads:
 one plain HTTP request that is not followed, which Reddit answered with a 301 to the post for a
 browser user agent and with a 403 for `Mozilla/5.0` alone (probed 2026-11-21).
 """
 
-import json
-import os
 import re
-import secrets
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from shutil import which
 from urllib.parse import urlencode, urljoin, urlsplit, quote
 
-from rsrc import checks, proc
+from rsrc import checks, copper
 from rsrc.html_markdown import to_markdown
 from rsrc import envelope as env
 from rsrc.channels import reddit_archive
 from rsrc.http import Client, NetworkError
 
 CHANNEL = "reddit"
-BACKEND = "ego-browser"
+BACKEND = "copper"
 SOURCE = "reddit"
 BASE = "https://www.reddit.com"
-TIMEOUT = 120
+TIMEOUT = 90  # seconds for the page script: up to 15 s for the page, then up to four 8 s scrolls
+BATCH_TIMEOUT = 45  # each thread of a batch gives up after 30 s
 MAX_SCROLLS = 4
-MARKER = "RSRC_REDDIT "
-STDERR_TAIL = 200
 SHARE_BACKEND = "reddit-redirect"
 SHARE_HEADERS = {"user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                                "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"}
 SCRIPT = Path(__file__).with_name("reddit_page.js")
-CLEANUP = Path(__file__).with_name("reddit_cleanup.js")
 
 TIMES = ("hour", "day", "week", "month", "year", "all")
 SEARCH_SORTS = ("relevance", "hot", "top", "new", "comments")
@@ -71,7 +64,7 @@ _COMMENT_TOMBSTONE = re.compile(
 
 def register(subparsers) -> None:
     parser = subparsers.add_parser("reddit", help="Reddit search and threads",
-                                   description="Uses Ego Lite for search and live reads, or Arctic Shift for archived reads.")
+                                   description="Uses Copper for search and live reads, or Arctic Shift for archived reads.")
     actions = parser.add_subparsers(dest="action", metavar="ACTION", required=True)
 
     search = actions.add_parser("search", help="search posts")
@@ -89,7 +82,7 @@ def register(subparsers) -> None:
     read.add_argument("--sort", choices=READ_SORTS, default="top", help="comment order (default top)")
     read.add_argument("--comments", type=int, default=50, help=f"comments, 0-{MAX_COMMENTS} (default 50)")
     read.add_argument("--backend", choices=(BACKEND, reddit_archive.BACKEND),
-                      help="default: use Ego Lite when installed, otherwise read the Arctic Shift archive")
+                      help="default: use Copper when it is running, otherwise read the Arctic Shift archive")
     read.set_defaults(run=run_read, action="read")
 
 
@@ -268,11 +261,11 @@ def run_read(args, ctx) -> dict:
         return env.usage(CHANNEL, "read", f"--comments must be between 0 and {MAX_COMMENTS}, got {args.comments}")
     meta = {"attempts": []}
     share = _SHARE_URL.match(args.post.strip())
-    backend = args.backend or (BACKEND if which("ego-browser") else reddit_archive.BACKEND)
+    backend = args.backend or (BACKEND if copper.Copper(ctx).reachable() else reddit_archive.BACKEND)
     if backend == reddit_archive.BACKEND:
         if share:
             return env.usage(CHANNEL, "read", "Arctic Shift read needs a /comments/ URL or post ID; "
-                             "share links are only supported by the Ego Lite backend")
+                             "share links are only supported by the Copper backend")
         if args.sort != "top":
             return env.usage(CHANNEL, "read", "Arctic Shift supports only --sort top (archived score)")
     if share:
@@ -435,52 +428,110 @@ def share_post(ctx, url: str) -> tuple[tuple[str, str | None] | None, tuple[str,
     return None, failure, env.attempt(SHARE_BACKEND, failure[0], 1, env.elapsed_ms(started))
 
 
-# --- Ego -------------------------------------------------------------------------
+# --- Copper ------------------------------------------------------------------------
 
-def script(input_: dict) -> str:
-    """The page script with its input as a JSON literal (never string-interpolated)."""
-    return f"const INPUT = {json.dumps(input_)};\n" + SCRIPT.read_text(encoding="utf-8")
+def program(entry: str) -> str:
+    """`reddit_page.js` as one function expression that runs `entry(INPUT)`."""
+    return f"async (INPUT) => {{\n{SCRIPT.read_text(encoding='utf-8')}\nreturn await {entry}(INPUT);\n}}"
+
+
+def _failure(e: copper.CopperError) -> tuple[str, str]:
+    if isinstance(e, copper.PageError) and re.search(r"time.?out|timed out", e.page_message, re.I):
+        return "timeout", str(e)
+    return e.code, str(e)
 
 
 def _load(ctx, input_: dict) -> tuple[dict | None, tuple[str, str] | None, dict]:
     """(page JSON, None, attempt) or (None, (code, message), attempt)."""
-    input_ = {**input_, "space": f"rsrc reddit {os.getpid()}-{secrets.token_hex(8)}"}
-    guarded = input_.get("comment_search") or input_["action"] == "batch"
-    if guarded:
-        input_["owner_pid"] = os.getpid()
+    if input_["action"] == "batch":
+        return _load_batch(ctx, input_)
     started = time.monotonic()
     try:
-        result = (ctx.runner or proc.run)(["ego-browser", "nodejs", "-e", script(input_)], TIMEOUT)
-    except KeyboardInterrupt:
-        if guarded:
-            _finish_abandoned(ctx, input_["space"])
-        raise
-    except proc.Missing:
-        return None, ("config", "ego-browser not found; install Ego Lite and keep it running"), \
-            env.attempt(BACKEND, "config")
-    except proc.Timeout:
-        if guarded:
-            _finish_abandoned(ctx, input_["space"])
-        return None, ("timeout", f"ego-browser did not finish within {TIMEOUT} s"), \
-            env.attempt(BACKEND, "timeout", ms=env.elapsed_ms(started))
+        with copper.open_tab(ctx, input_["url"]) as tab:
+            page = tab.run(program("loadPage"), input_, TIMEOUT)
+    except copper.CopperError as e:
+        code, message = _failure(e)
+        return None, (code, message), env.attempt(BACKEND, code, ms=env.elapsed_ms(started))
     ms = env.elapsed_ms(started)
-    if guarded and result.code != 0:
-        _finish_abandoned(ctx, input_["space"])
-    line = result_line(result, MARKER)
-    page = None
-    if line is not None:
-        try:
-            page = json.loads(line[len(MARKER):])
-        except ValueError:
-            page = None
-    if result.code == 0 and isinstance(page, dict):
-        _render(page)
-    if result.code != 0 or not isinstance(page, dict):
-        tail = output_tail(result, MARKER)
-        message = f"ego-browser exited with code {result.code}" if result.code else "ego-browser printed no result"
-        return None, ("upstream_error", f"{message}: {tail}" if tail else message), \
+    if not isinstance(page, dict):
+        return None, ("upstream_error", "the Reddit page script returned no result"), \
             env.attempt(BACKEND, "upstream_error", ms=ms)
+    _render(page)
     return page, None, env.attempt(BACKEND, "ok", page.get("loads"), ms)
+
+
+def _load_batch(ctx, input_: dict) -> tuple[dict | None, tuple[str, str] | None, dict]:
+    """Each thread in a background tab of its own, read concurrently. A wall on one thread (a
+    refusal, login or community gate) stops the batch: threads still loading stay `cancelled`.
+    Every tab opened here is closed before this returns."""
+    urls = input_["urls"]
+    rows: list[dict] = [{"cancelled": True} for _ in urls]
+    started = time.monotonic()
+    driver = copper.Copper(ctx)
+    tabs: list[copper.Tab] = []
+    try:
+        for url in urls:
+            tabs.append(driver.open(url))
+        running = {}
+        for index, tab in enumerate(tabs):
+            try:
+                tab.wait_loaded()
+                running[index] = tab.start(program("previewThread"), input_)
+            except copper.CopperError as e:
+                if e.code == "config" or isinstance(e, copper.TabGone):
+                    raise
+                rows[index] = {"error": _failure(e)[0], "ms": env.elapsed_ms(started)}
+        for _ in tabs[0]._waits(BATCH_TIMEOUT) if tabs else ():
+            if not running:
+                break
+            for index in list(running):
+                try:
+                    done, value = tabs[index].poll(running[index])
+                except copper.CopperError as e:
+                    if e.code == "config" or isinstance(e, copper.TabGone):
+                        raise
+                    del running[index]
+                    rows[index] = {"error": _failure(e)[0], "ms": env.elapsed_ms(started)}
+                    continue
+                if not done:
+                    continue
+                del running[index]
+                if not isinstance(value, dict) or not isinstance(value.get("page"), dict):
+                    rows[index] = {"error": "upstream_error", "ms": env.elapsed_ms(started)}
+                    continue
+                rows[index] = {"page": value["page"], "ms": env.elapsed_ms(started)}
+                if value.get("wall"):
+                    running.clear()
+                    break
+        for index in running:
+            rows[index] = {"error": "timeout", "ms": env.elapsed_ms(started)}
+    except copper.CopperError as e:
+        code, message = _failure(e)
+        _close_all(tabs, e)
+        return None, (code, message), env.attempt(BACKEND, code, ms=env.elapsed_ms(started))
+    except BaseException as e:
+        _close_all(tabs, e)
+        raise
+    try:
+        _close_all(tabs, None)
+    except copper.CopperError as e:
+        return None, (e.code, str(e)), env.attempt(BACKEND, e.code, ms=env.elapsed_ms(started))
+    _render(rows)
+    return {"loads": len(urls), "rows": rows}, None, env.attempt(BACKEND, "ok", len(urls), env.elapsed_ms(started))
+
+
+def _close_all(tabs, error) -> None:
+    """Close every tab; with no `error` in flight, the first failure to close is raised."""
+    failures = []
+    for tab in tabs:
+        try:
+            tab.close()
+        except copper.CopperError as e:
+            failures.append(e)
+    if failures and error is None:
+        raise failures[0]
+    for failure in failures:
+        error.add_note(f"Closing a Copper tab also failed: {failure}")
 
 
 def _render(node) -> None:
@@ -505,29 +556,6 @@ def _render(node) -> None:
     for child in node.values():
         if isinstance(child, (list, dict)):
             _render(child)
-
-
-def _finish_abandoned(ctx, name):
-    cleanup = f"const INPUT = {json.dumps({'space': name})};\n" + CLEANUP.read_text(encoding="utf-8")
-    (ctx.runner or proc.run)(["ego-browser", "nodejs", "-e", cleanup], 15)
-
-
-def _lines(result: proc.Result) -> list[str]:
-    """Output lines of both streams: ego-browser prints the script's console output on stderr.
-    Split on "\\n" only: JSON.stringify leaves U+2028/U+2029/U+0085 unescaped, and
-    str.splitlines() would cut a result line at them."""
-    return [line.rstrip("\r") for line in (result.stdout + "\n" + result.stderr).split("\n")]
-
-
-def result_line(result: proc.Result, marker: str) -> str | None:
-    """The last output line starting with `marker`."""
-    return next((line for line in reversed(_lines(result)) if line.startswith(marker)), None)
-
-
-def output_tail(result: proc.Result, marker: str) -> str:
-    """Last STDERR_TAIL chars of output, without `marker` lines (a page's worth of JSON)."""
-    lines = [line for line in _lines(result) if line.strip() and not line.startswith(marker)]
-    return "\n".join(lines)[-STDERR_TAIL:]
 
 
 def page_failure(page: dict, action: str) -> tuple[str, str]:

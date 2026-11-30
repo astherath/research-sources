@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from rsrc import cli, proc
-from rsrc.channels import reddit, reddit_archive
+from rsrc import cli, copper, proc
+from rsrc.channels import reddit_archive
 from rsrc.envelope import ITEM_KEYS
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -20,7 +20,7 @@ TREE_API = reddit_archive.API + "/comments/tree?link_id=1641krf&limit=200"
 
 @pytest.fixture
 def run(monkeypatch, capsys):
-    def command(args, *responses, ego=False):
+    def command(args, *responses, copper_running=False):
         urls = []
         remaining = iter(responses)
 
@@ -30,15 +30,14 @@ def run(monkeypatch, capsys):
             return next(remaining)
 
         def runner(argv, timeout):
-            if args[0] == "check":
-                assert argv[:3] == ["ego-browser", "nodejs", "-e"]
-                raise proc.Missing("ego-browser")
-            pytest.fail("Archive read must not invoke a subprocess")
+            assert argv == [copper.DEFAULT_BIN, "--json", "health"], "Archive read must not use Copper"
+            if copper_running:
+                pytest.fail("an explicit archive read must not ask Copper")
+            raise proc.Missing("copper")
 
         def redirect(*args):
             pytest.fail("Archive read must not resolve share links through Reddit")
 
-        monkeypatch.setattr(reddit, "which", lambda _: "/bin/ego-browser" if ego else None)
         ctx = cli.Context(transport=transport, runner=runner, redirect=redirect, sleep=lambda _: None)
         exit_code = cli.main(args, ctx)
         assert next(remaining, None) is None
@@ -77,7 +76,7 @@ def test_explicit_backend_and_comment_limit_rank_by_score(run):
     tree = json.loads(TREE)
     tree["data"][1]["data"]["score"] = 10
     code, out, urls = run(["reddit", "read", "t3_1641krf", "--backend", "arctic-shift", "--comments", "1"],
-                          (200, POST), response(tree), ego=True)
+                          (200, POST), response(tree), copper_running=True)
     assert code == 0 and urls == [POST_API, TREE_API]
     assert [item["id"] for item in out["items"]] == ["t3_1641krf", "t1_jy7o5p5"]
     assert "Returned 1 comment. The fetched tree supplied 3" in " ".join(out["meta"]["notes"])
@@ -97,7 +96,7 @@ def test_archive_reads_the_linked_comment_ahead_of_replies(run, limit, replies):
         del row["replies"]
         comments = response({"data": [row]})
     code, out, urls = run(["reddit", "read", url, "--backend", "arctic-shift", "--comments", str(limit)],
-                          response({"data": [post]}), comments, ego=True)
+                          response({"data": [post]}), comments, copper_running=True)
     assert code == 0 and out["input"]["comment_id"] == "lphy20c"
     item = out["items"][1]
     assert (item["id"], item["url"], item["raw"]["linked"]) == ("t1_lphy20c", url, True)
@@ -113,7 +112,7 @@ def test_archive_empty_focused_tree_still_returns_the_verified_comment(run):
     del comment["replies"]
     url = "https://www.reddit.com/r/DrewGooden/comments/1fs5dql/_/lphy20c/"
     code, out, urls = run(["reddit", "read", url, "--backend", "arctic-shift"],
-                          response({"data": [post]}), response({"data": []}), response({"data": [comment]}), ego=True)
+                          response({"data": [post]}), response({"data": []}), response({"data": [comment]}), copper_running=True)
     assert code == 0 and [item["id"] for item in out["items"]] == ["t3_1fs5dql", "t1_lphy20c"]
     assert out["items"][1]["raw"]["linked"] is True
     assert "Arctic Shift returned no reply tree for the comment, so its replies are not included." in out["meta"]["notes"]
@@ -228,13 +227,14 @@ def test_zero_comment_thread_is_a_real_post_only_result(run):
     assert code == 0 and len(out["items"]) == 1 and urls == [POST_API, TREE_API]
 
 
-def test_check_confirms_archive_read_when_ego_is_absent(run):
+def test_check_confirms_archive_read_when_copper_is_absent(run):
     code, out, urls = run(["check", "reddit"], (200, POST), (200, TREE))
     assert code == 0 and urls == [POST_API, TREE_API] and out["meta"]["sources"] == {"reddit": "ok"}
-    assert out["items"][0]["text"] == "Thread reads work through the Arctic Shift archive. Reddit search requires Ego Lite."
+    assert out["items"][0]["text"] == ("Thread reads work through the Arctic Shift archive. Reddit search requires "
+                                       f"Copper ({copper.MISSING}).")
 
 
-def test_check_live_requires_ego(run):
+def test_check_live_requires_copper(run):
     code, out, urls = run(["check", "reddit", "--live-reddit"])
     assert code == 2 and not urls and out["error"]["code"] == "config"
 

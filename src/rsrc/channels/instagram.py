@@ -1,25 +1,21 @@
 """Read one public Instagram post and resolve its media through FastDL."""
 
-import json
-import os
 import re
-import secrets
 import time
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import parse_qs, urlsplit
 
-from rsrc import checks, http, proc
+from rsrc import checks, copper, http, proc
 from rsrc import envelope as env
-from rsrc.channels.reddit import CLEANUP, result_line
 
 PUBLIC = "instagram-public"
 FASTDL = "instagram-fastdl"
 DOWNLOAD = "instagram-download"
 SCRIPT = Path(__file__).with_name("instagram_page.js")
-MARKER = "RSRC_INSTAGRAM "
-BROWSER_TIMEOUT = 60
+FASTDL_PAGE = "https://fastdl.app/en"
+BROWSER_TIMEOUT = 45  # the page script waits up to 10 s for the form and 20 s for the links
 DOWNLOAD_TIMEOUT = 180
 MAX_BYTES = 512 * 1024 * 1024
 MEDIA_TYPES = {".mp4": "video", ".jpg": "image", ".jpeg": "image",
@@ -123,47 +119,19 @@ def _metadata(ctx, url, identity):
                     })
 
 
-def _ego(runner, script, inputs, timeout):
-    code = f"const INPUT = {json.dumps(inputs)};\n" + script.read_text(encoding="utf-8")
-    return runner(["ego-browser", "nodejs", "-e", code], timeout)
-
-
-def _cleanup(runner, inputs):
-    try:
-        result = _ego(runner, CLEANUP, {"space": inputs["space"]}, 15)
-    except (proc.Missing, proc.Timeout, OSError) as exc:
-        raise http.HttpError("Ego Lite did not confirm task-space cleanup.") from exc
-    if result.code:
-        raise http.HttpError("Ego Lite did not finish the Instagram task space.")
-
-
 def _fastdl(ctx, url):
-    runner = ctx.runner or proc.run
-    inputs = {"url": url, "space": f"rsrc instagram {os.getpid()}-{secrets.token_hex(8)}",
-              "block_markers": checks.BLOCK_MARKERS}
+    """FastDL's page in a background Copper tab of rsrc's own, closed when the lookup ends."""
+    inputs = {"url": url, "block_markers": checks.BLOCK_MARKERS}
+    program = f"async (INPUT) => {{\n{SCRIPT.read_text(encoding='utf-8')}\nreturn await lookup(INPUT);\n}}"
     try:
-        result = _ego(runner, SCRIPT, inputs, BROWSER_TIMEOUT)
-    except proc.Missing as exc:
-        raise Failure("config", "ego-browser not found. Install Ego Lite and keep it running.") from exc
-    except KeyboardInterrupt as exc:
-        try:
-            _cleanup(runner, inputs)
-        except http.HttpError as cleanup_error:
-            raise exc from cleanup_error
-        raise
-    except proc.Timeout as exc:
-        _cleanup(runner, inputs)
-        raise Failure("timeout", "Ego Lite did not finish the FastDL lookup in time.") from exc
-    if result.code:
-        _cleanup(runner, inputs)
-        raise http.HttpError(f"Ego Lite could not complete the FastDL lookup (exit {result.code}).")
-    line = result_line(result, MARKER)
-    try:
-        state = json.loads(line[len(MARKER):]) if line else None
-    except ValueError as exc:
-        raise http.HttpError("Ego Lite printed an invalid FastDL result.") from exc
+        with copper.open_tab(ctx, FASTDL_PAGE) as tab:
+            state = tab.run(program, inputs, BROWSER_TIMEOUT)
+    except copper.CopperError as exc:
+        if exc.code == "timeout":
+            raise Failure("timeout", "Copper did not finish the FastDL lookup in time.") from exc
+        raise Failure(exc.code, f"Copper could not complete the FastDL lookup: {exc}") from exc
     if not isinstance(state, dict) or not isinstance(state.get("links"), list):
-        raise http.HttpError("Ego Lite printed no readable FastDL result.")
+        raise http.HttpError("The FastDL page returned no readable result.")
 
     http.raise_refusal(state.get("status"), b"", "FastDL")
     message = str(state.get("message") or "").lower()

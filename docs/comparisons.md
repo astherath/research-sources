@@ -113,7 +113,7 @@ Where `rsrc` was slower, slow, or failed:
 - **GitHub issue search.** Agent-Reach was faster in both sessions: 0.61 s and 0.59 s against 1.29 s and 0.90 s. Agent-Reach answers this task through its web search.
 - **YouTube and LinkedIn reads.** `rsrc` and Agent-Reach were level. The session medians for a transcript were 2.02 s and 2.03 s for `rsrc` against 2.19 s and 1.98 s. For a LinkedIn post they were 0.69 s and 0.79 s against 1.31 s and 0.43 s.
 - **Five signed-in runs took more than 3 s.** In the first session, one GitHub repository read took 13.0 s and one GitHub issue search took 12.8 s. GitHub's public API stalled for about 11 s, and `rsrc` then repeated the request with the `gh` login. The other three were a Reddit share link at 4.3 s, a Reddit search at 3.4 s and a missing Product Hunt product at 3.3 s.
-- **A new install fails four tasks.** X search and X account search fail because the public X search route that `rsrc` uses has returned HTTP 503 since 2026-11-19. Reddit search and Reddit share links need Ego Lite. Each failure is reported as an error.
+- **A new install fails four tasks.** X search and X account search fail because the public X search route that `rsrc` uses has returned HTTP 503 since 2026-11-19. Reddit search and Reddit share links need a browser (Ego Lite when measured; Copper in this fork). Each failure is reported as an error.
 - **A new install reads an X timeline slowly.** The public route took 5.1 s to 9.5 s for 40 posts and failed once in 6 runs.
 
 Limits:

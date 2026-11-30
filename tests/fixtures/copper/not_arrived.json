@@ -1,0 +1,9 @@
+{
+  "content": [
+    {
+      "text": "The page ({URL}) has not arrived: the site has not answered yet, and this tab still holds the page before it. Nothing was read; call again in a moment or use another address.",
+      "type": "text"
+    }
+  ],
+  "isError": true
+}

@@ -11,15 +11,15 @@ as `error.message` unchanged.
 import argparse
 import re
 import shlex
-import shutil
 from contextlib import nullcontext
 import time
 from datetime import date
 
-from rsrc import checks, chrome
+from rsrc import checks, copper
 from rsrc import envelope as env
-from rsrc.channels.x import browser, connection, fx, search, timeline
-from rsrc.channels.x.auth import BACKENDS, FX_BACKEND, CookieError, load_cookies, load_search_order
+from rsrc.channels.x import browser, fx, search, timeline
+from rsrc.channels.x.auth import (BACKENDS, COPPER_BACKEND, FX_BACKEND, RETIRED, CookieError, load_cookies,
+                                  load_search_order, retired_message)
 from rsrc.channels.x.record import to_int
 from rsrc.http import CapReached, Client, HttpError
 
@@ -55,6 +55,18 @@ def positive_int(value):
     return number
 
 
+def backend_name(value):
+    if value in RETIRED:
+        raise argparse.ArgumentTypeError(retired_message(value))
+    if value not in BACKENDS:
+        raise argparse.ArgumentTypeError(f"invalid choice: {value!r} (choose from {', '.join(BACKENDS)})")
+    return value
+
+
+CONNECT_REMOVED = ("rsrc x connect was removed: this build routes browser work through Copper. Sign in to x.com "
+                   "in Copper; x search and x timeline use that session with no setup.")
+
+
 def iso_date(value):
     try:
         return date.fromisoformat(value)
@@ -65,10 +77,11 @@ def iso_date(value):
 def add_commands(commands) -> dict[str, argparse.ArgumentParser]:
     """Add the actions to a subparsers object; return {action name: its parser}."""
     parsers = {}
-    parsers["connect"] = p = commands.add_parser("connect", help="connect X search and timeline to Google Chrome")
-    p.add_argument("--cdp", metavar="ENDPOINT", help="connect to an existing loopback Chrome debugging endpoint")
+    parsers["connect"] = p = commands.add_parser("connect", help="removed: Copper replaces it")
+    p.add_argument("--cdp", metavar="ENDPOINT", help="removed with the Chrome route")
     parsers["search"] = p = commands.add_parser(
-        "search", help="search X posts in RSRC_X_SEARCH order (default: connected Chrome, configured cookies, else public search)")
+        "search", help="search X posts in RSRC_X_SEARCH order (default: Copper when it is running, "
+                       "configured cookies, else public search)")
     p.add_argument("query", help='X search query, e.g. \'"Letta Code" -filter:replies min_faves:5\'')
     p.add_argument("--since", type=iso_date, help="start date YYYY-MM-DD (inclusive); enables date windows")
     p.add_argument("--until", type=iso_date,
@@ -77,9 +90,9 @@ def add_commands(commands) -> dict[str, argparse.ArgumentParser]:
     p.add_argument("--limit", type=positive_int, help="max unique posts in total, across all date windows")
     p.add_argument("--per-window", type=positive_int,
                    help="max unique posts per date window (defaults to --limit, otherwise 20)")
-    p.add_argument("--backend", choices=BACKENDS, default=None,
+    p.add_argument("--backend", type=backend_name, metavar="{" + ",".join(BACKENDS) + "}", default=None,
                    help="use only this backend, ignoring RSRC_X_SEARCH. fxtwitter needs no login; "
-                        "x-graphql uses configured cookies; x-browser uses Ego Lite; x-chrome uses Google Chrome")
+                        "x-graphql uses configured cookies; x-copper uses the X account signed in to Copper")
     p.add_argument("--top", action="store_true", help="X's Top ranking instead of Latest")
     p.add_argument("--max-requests", type=positive_int, default=25,
                    help="hard cap on HTTP requests for this command (default 25)")
@@ -98,7 +111,7 @@ def add_commands(commands) -> dict[str, argparse.ArgumentParser]:
 
     parsers["timeline"] = p = commands.add_parser(
         "timeline", help="one account: its profile, then its newest posts (no login)")
-    p.add_argument("--backend", choices=BACKENDS,
+    p.add_argument("--backend", type=backend_name, metavar="{" + ",".join(BACKENDS) + "}",
                    help="override the same backend selection used by x search")
     p.add_argument("--max-requests", type=int, choices=range(1, 6), default=5,
                    help="HTTP request cap, including account lookup (default 5)")
@@ -111,21 +124,12 @@ def add_commands(commands) -> dict[str, argparse.ArgumentParser]:
 # --- runs ----------------------------------------------------------------------
 
 def run_connect(args, ctx):
-    try:
-        if args.cdp is None:
-            endpoint, _ = connection.managed_browser(ctx.environ, signin=True)
-            note = "Sign in to X in the dedicated Chrome window, then run rsrc x search."
-        else:
-            endpoint = args.cdp
-            chrome.discover(endpoint)
-            note = "Connected to Google Chrome. Search uses the X login in that profile."
-        connection.save(ctx.environ, endpoint, args.cdp is None)
-    except (chrome.ChromeError, CookieError) as e:
-        return env.envelope(CHANNEL, "connect", {}, "x-chrome", error=env.error("config", str(e)))
-    except OSError:
-        return env.envelope(CHANNEL, "connect", {}, "x-chrome",
-                            error=env.error("config", "Could not start Chrome or save its connection settings."))
-    return env.envelope(CHANNEL, "connect", {}, "x-chrome", [env.item(id="x-chrome", source="x-chrome", text=note)])
+    return env.envelope(CHANNEL, "connect", {}, None, error=env.error("usage", CONNECT_REMOVED))
+
+
+def search_order(ctx) -> tuple[str, ...]:
+    """The default backend order; asks Copper whether it is running only when no order is set."""
+    return load_search_order(ctx.environ, copper_ready=lambda: copper.Copper(ctx).reachable())
 
 
 def cap_warning(action, count, limit):
@@ -141,7 +145,7 @@ def run_search(args, ctx) -> dict:
     if args.limit is not None:
         input["limit"] = args.limit
     try:
-        order = (args.backend,) if args.backend else load_search_order(ctx.environ)
+        order = (args.backend,) if args.backend else search_order(ctx)
     except CookieError as e:
         return env.envelope(CHANNEL, "search", input, None, [], meta={"attempts": []},
                             error=env.error(e.code, str(e)))
@@ -169,10 +173,7 @@ def run_search(args, ctx) -> dict:
 
 
 def browser_remedy(args):
-    hint = "For Google Chrome, run rsrc x connect. "
-    if not shutil.which("ego-browser"):
-        return hint + "ego-browser is unavailable. To install Ego Lite on macOS, run: open https://lite.ego.app"
-    command = ["rsrc", "x", "search", "--backend", "x-browser"]
+    command = ["rsrc", "x", "search", "--backend", COPPER_BACKEND]
     for flag, default in (("since", None), ("until", None), ("window_days", 7),
                           ("per_window", None), ("limit", None), ("max_requests", 25)):
         value = getattr(args, flag)
@@ -182,9 +183,8 @@ def browser_remedy(args):
             command.extend(["--" + flag.replace("_", "-"), str(value)])
     if args.top:
         command.append("--top")
-    if args.max_requests < 2:
-        return hint + "To use your signed-in Ego Lite account and allow two requests, run: " + shlex.join([*command, "--", args.query])
-    return hint + "To use the X account signed in to Ego Lite, run: " + shlex.join([*command, "--", args.query])
+    return ("To search as the X account signed in to Copper, open Copper, sign in to x.com there, and run: "
+            + shlex.join([*command, "--", args.query]))
 
 
 def _search(args, backend, ctx, max_requests) -> dict:
@@ -195,8 +195,7 @@ def _search(args, backend, ctx, max_requests) -> dict:
     notes = []
     run = {"backend": backend, "items": items, "meta": {"notes": notes}, "error": None}
     try:
-        stats, capped = search_posts(args, backend, client, ctx.environ,
-                                       lambda record: items.append(to_item(record)), notes)
+        stats, capped = search_posts(args, backend, client, ctx, lambda record: items.append(to_item(record)))
     except (UsageError, CookieError, HttpError) as e:
         code = error_code(e)
         # Usage and cookie errors happen before any request: no backend call to report.
@@ -216,11 +215,11 @@ def _search(args, backend, ctx, max_requests) -> dict:
     return {**run, "outcome": outcome, "attempts": [_attempt(backend, outcome, client, started)]}
 
 
-def search_posts(args, backend, client, environ, sink, notes) -> tuple[dict, bool]:
+def search_posts(args, backend, client, ctx, sink) -> tuple[dict, bool]:
     """Run a search from parsed `search` args on `backend`, passing each record to `sink(record)`.
 
     Returns collection statistics and whether the request cap stopped the search.
-    Raises UsageError (bad arguments), CookieError (missing cookies, x-graphql only) and HttpError
+    Raises UsageError (bad arguments), CookieError (missing cookies or Copper setup) and HttpError
     (incl. AuthError, RateLimited) as they occur.
     """
     if (args.since or args.until) and re.search(r"\b(since|until)(_time)?:", args.query):
@@ -231,10 +230,10 @@ def search_posts(args, backend, client, environ, sink, notes) -> tuple[dict, boo
         raise UsageError("--since must be before --until")
     windowed = search.window_queries(args.query, args.since, until, args.window_days)
     if backend == "x-graphql":
-        cookies = load_cookies(environ)
-        backend_session = nullcontext(search.Searcher(client, cookies, search.query_id_cache(environ)))
-    elif backend in ("x-chrome", "x-browser"):
-        backend_session = browser.session_for(backend, client, environ, notes)
+        cookies = load_cookies(ctx.environ)
+        backend_session = nullcontext(search.Searcher(client, cookies, search.query_id_cache(ctx.environ)))
+    elif backend == COPPER_BACKEND:
+        backend_session = browser.Searcher(client, ctx)
     else:
         backend_session = nullcontext(fx.Searcher(client))
     stats, capped = {}, False
@@ -376,7 +375,7 @@ def run_timeline(args, ctx) -> dict:
     if problem:
         return env.envelope(CHANNEL, "timeline", input, FX_BACKEND, error=env.error("usage", problem))
     try:
-        order = (args.backend,) if args.backend else load_search_order(ctx.environ)
+        order = (args.backend,) if args.backend else search_order(ctx)
     except CookieError as e:
         return env.envelope(CHANNEL, "timeline", input, None, error=env.error(e.code, str(e)))
     attempts, notes = [], []
@@ -388,7 +387,7 @@ def run_timeline(args, ctx) -> dict:
         remaining -= attempt["requests"]
         if result["ok"] or remaining == 0:
             break
-        if (backend != "x-chrome" and not args.backend and result["error"]["code"] == "config"
+        if (not args.backend and result["error"]["code"] == "config"
                 and len(order) == 1 and not attempt["requests"]):
             notes.append(str(result["error"]["message"]))
             result = _timeline_attempt(FX_BACKEND, handle, args.limit, remaining, ctx, input)
@@ -416,9 +415,8 @@ def _timeline_attempt(backend, handle, limit, remaining, ctx, input):
                 if not account and isinstance(author, dict) and str(author.get("screen_name")).lower() == handle.lower():
                     account = account_item(author)
         else:
-            if backend in ("x-chrome", "x-browser"):
-                session = browser.session_for(backend, client, ctx.environ, notes)
-                author, records, capped = browser.timeline(session, handle, limit)
+            if backend == COPPER_BACKEND:
+                author, records, capped = browser.timeline(browser.Searcher(client, ctx), handle, limit)
             else:
                 cookies = load_cookies(ctx.environ)
                 with client.reuse_https("x.com"):

@@ -7,17 +7,40 @@ const source = readFileSync(new URL("../src/rsrc/channels/instagram_page.js", im
 const states = JSON.parse(readFileSync(new URL("./fixtures/instagram_fastdl.json", import.meta.url)));
 const url = "https://www.instagram.com/reel/Recorded/";
 
-async function run(state, { navigationError, waitError, landingChallenge, landingError, interstitial, apiStatus,
-  hiddenPlaceholder, events: expected = ["fill", "submit", "finish", "print"] } = {}) {
+// FastDL's page as `lookup` sees it in rsrc's own Copper tab. Time is fake: each pause advances
+// the clock by its length at once.
+async function run(state, { landingChallenge, landingError, interstitial, apiStatus, hiddenPlaceholder,
+  noForm, noButton, events: expected = ["fill", "submit"] } = {}) {
   const events = [];
-  let output;
   let submitted = false;
   let loading = hiddenPlaceholder;
+  let now = 0;
   const visible = { getClientRects: () => [{}], visibility: "visible" };
+  class Input {
+    constructor() { Object.assign(this, visible); this.value = ""; }
+    dispatchEvent(event) {
+      assert.equal(event.bubbles, true);
+      if (event.type === "input") {
+        assert.equal(this.value, url);
+        events.push("fill");
+      }
+    }
+  }
+  Object.defineProperty(Input.prototype, "value", {
+    get() { return this._value; }, set(value) { this._value = value; }, configurable: true,
+  });
+  const input = new Input();
+  const button = { ...visible, innerText: " Download ", click() { submitted = true; events.push("submit"); } };
+  input.form = { querySelectorAll: selector => selector === "button" && !noButton ? [{ ...visible, innerText: "Paste" }, button] : [] };
   const document = {
     get title() { return submitted && interstitial ? "Just a moment..." : "FastDL"; },
+    querySelector(selector) {
+      assert.equal(selector, 'input[placeholder="Insert instagram link here"]');
+      return noForm ? null : input;
+    },
     querySelectorAll(selector) {
       if (selector.startsWith("a[")) {
+        if (submitted && loading) loading = false;  // the first look after submitting sees a placeholder
         return submitted && !loading ? state.links.map(href => ({ ...visible, href })) : [];
       }
       if (selector === ".error-message__text") {
@@ -31,103 +54,61 @@ async function run(state, { navigationError, waitError, landingChallenge, landin
       return [];
     },
   };
-  const page = {
-    async goto(address) {
-      assert.equal(address, "https://fastdl.app/en");
-      if (navigationError) throw navigationError;
-    },
-    async waitForSelector() {},
-    async fill(selector, value) {
-      assert.equal(selector, 'input[placeholder="Insert instagram link here"]');
-      assert.equal(value, url);
-      events.push("fill");
-    },
-    async click(selector) {
-      assert.equal(selector, "loc=role:button[name='Download']");
-      submitted = true;
-      events.push("submit");
-    },
-    async evaluate(fn, arg) { return fn(arg); },
-    async waitForFunction(fn, arg) {
-      if (waitError) throw waitError;
-      if (loading) {
-        assert.equal(fn(arg), null);
-        loading = false;
-      }
-      if (!fn(arg)) throw new Error("wait timed out");
-    },
-  };
-  const task = {
-    page: () => page,
-    async finish(options) {
-      assert.equal(options.keep.length, 0);
-      events.push("finish");
-    },
-  };
-  const work = runInNewContext(`(async () => { ${source} })()`, {
-    document,
+  const context = {
+    document, Event: class { constructor(type, options) { this.type = type; this.bubbles = options.bubbles; } },
     getComputedStyle: node => ({ visibility: node.visibility }),
     performance: { getEntriesByType(type) {
       if (type === "navigation") return [{ responseStatus: state.status }];
       if (submitted && apiStatus) return [{ name: "https://api-wh.fastdl.app/test", responseStatus: apiStatus }];
       return [];
     } },
-    INPUT: { url, space: "test", block_markers: ["just a moment..."] },
-    taskSpace: () => task,
-    console: { log(line) {
-      assert.ok(line.startsWith("RSRC_INSTAGRAM "));
-      events.push("print");
-      output = JSON.parse(line.slice("RSRC_INSTAGRAM ".length));
-    } },
-  });
-  const failure = navigationError || waitError;
-  if (failure && !failure.message.includes("timed out")) {
-    await assert.rejects(work, failure);
-    assert.equal(events.at(-1), "finish");
-    assert.equal(output, undefined);
-  } else {
-    await work;
-    assert.deepEqual(events, expected);
-  }
-  return output;
+    Date: { now: () => now },
+    setTimeout: (resolve, ms) => { now += ms; resolve(); },
+  };
+  const lookup = runInNewContext(`${source}\n;lookup`, context);
+  const output = await Promise.resolve(lookup({ url, block_markers: ["just a moment..."] }))
+    .then(value => JSON.parse(JSON.stringify(value)));
+  assert.deepEqual(events, expected);
+  return { output, now };
 }
 
-test("returns photo links and closes the task space", async () => {
-  assert.deepEqual(await run(states.photo, { hiddenPlaceholder: true }), states.photo);
+test("fills the form, submits it with its Download button and returns the photo links", async () => {
+  const { output } = await run(states.photo, { hiddenPlaceholder: true });
+  assert.deepEqual(output, states.photo);
 });
 
 test("returns an explicit page error or a timed-out lookup", async () => {
-  assert.equal((await run(states.private)).message, states.private.message);
-  assert.equal((await run(states.empty)).timed_out, true);
+  assert.equal((await run(states.private)).output.message, states.private.message);
+  const { output, now } = await run(states.empty);
+  assert.equal(output.timed_out, true);
+  assert.ok(now >= 20000 && now < 20200);
 });
 
 test("does not submit after a navigation refusal or a visible error on arrival", async () => {
-  const events = ["finish", "print"];
+  const events = [];
   for (const status of [401, 403, 429]) {
-    assert.equal((await run({ ...states.empty, status }, { events })).status, status);
+    assert.equal((await run({ ...states.empty, status }, { events })).output.status, status);
   }
-  assert.equal((await run(states.empty, { landingChallenge: true, events })).blocked, true);
+  assert.equal((await run(states.empty, { landingChallenge: true, events })).output.blocked, true);
   const landingError = "Too many requests";
-  assert.equal((await run(states.empty, { landingError, events })).message, landingError);
+  assert.equal((await run(states.empty, { landingError, events })).output.message, landingError);
 });
 
 test("preserves an API refusal or an interstitial after submission", async () => {
-  const refusal = await run(states.empty, { apiStatus: 403 });
+  const refusal = (await run(states.empty, { apiStatus: 403 })).output;
   assert.equal(refusal.status, 403);
   assert.equal(refusal.timed_out, undefined);
-  const challenge = await run(states.empty, { interstitial: true });
+  const challenge = (await run(states.empty, { interstitial: true })).output;
   assert.equal(challenge.blocked, true);
   assert.equal(challenge.timed_out, undefined);
 });
 
-test("closes the task space when an Ego action fails", async () => {
-  await run(states.empty, { navigationError: new Error("navigation failed") });
-  await run(states.empty, { waitError: new Error("evaluation failed") });
+test("a form that never shows is a timed-out lookup", async () => {
+  const { output, now } = await run(states.empty, { noForm: true, events: [] });
+  assert.deepEqual(output, { links: [], timed_out: true });
+  assert.ok(now >= 10000 && now < 10200);
 });
 
-
-test("a navigation timeout still closes the task space and reports the timeout", async () => {
-  const output = await run(states.empty, { navigationError: new Error("navigation timed out"),
-    events: ["finish", "print"] });
-  assert.deepEqual(output, { links: [], timed_out: true });
+test("a form without its Download button fails instead of reading as empty", async () => {
+  await assert.rejects(run(states.empty, { noButton: true, events: ["fill"] }), /no Download button/);
 });

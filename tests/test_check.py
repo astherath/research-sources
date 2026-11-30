@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from rsrc import cli, proc
+from fake_copper import FakeCopper
+from rsrc import cli, copper, proc
 from rsrc.channels import check
 from rsrc.channels.x import auth
 from rsrc.envelope import ITEM_KEYS
@@ -37,13 +38,17 @@ def ok(stdout: str = "") -> proc.Result:
 
 
 class FakeRunner:
-    """Answers runner calls in order from canned Results or exceptions; records argv."""
+    """Answers runner calls in order from canned Results or exceptions; records argv. Calls to
+    `copper` go to `copper` instead (by default a Copper that is not running) and are not recorded."""
 
-    def __init__(self, *responses):
+    def __init__(self, *responses, copper=None):
         self.responses = list(responses)
+        self.copper = copper or FakeCopper(health=False)
         self.argvs: list[list[str]] = []
 
     def __call__(self, argv, timeout, **kwargs):
+        if argv[0] == copper.DEFAULT_BIN:
+            return self.copper(argv, timeout, **kwargs)
         self.argvs.append(argv)
         response = self.responses.pop(0)
         if isinstance(response, Exception):
@@ -115,8 +120,8 @@ def rsrc(monkeypatch, capsys):
 
 
 def healthy_runner() -> FakeRunner:
-    """The reddit probe, then the youtube probe."""
-    return FakeRunner(proc.Result(0, "", "RSRC_REDDIT_OK 3\n"), ok(YOUTUBE_META))
+    """Copper running, then the youtube probe."""
+    return FakeRunner(ok(YOUTUBE_META), copper=FakeCopper())
 
 
 # all channels
@@ -139,16 +144,16 @@ def test_all_healthy_checks_every_channel_without_any_x_or_reddit_request(rsrc, 
     assert transport.urls == [HN_PROBE_URL,
                               "https://itunes.apple.com/search?entity=software&country=us&term=Wikipedia&limit=1",
                               check.LINKEDIN_POST]
-    assert [argv[0] for argv in runner.argvs] == ["ego-browser", "yt-dlp"]  # no `uv` run
-    [ego, youtube_probe] = runner.argvs
-    assert youtube_probe == YOUTUBE_PROBE
-    assert ego[:3] == ["ego-browser", "nodejs", "-e"] and "goto" not in ego[3] and "reddit.com" not in ego[3]
+    assert runner.argvs == [YOUTUBE_PROBE]  # no `uv` run
+    assert runner.copper.commands() == ["health", "health"] and runner.copper.tabs == []  # no page loaded
 
     x = out["items"][0]
-    assert x["raw"]["file_mode"] == reported_mode(0o600) and x["raw"]["env_keys"] == [] and x["raw"]["x_graphql"] == "ready"
-    assert x["raw"]["live"] is None
+    assert x["raw"]["file_mode"] == reported_mode(0o600) and x["raw"]["env_keys"] == []
+    assert x["raw"]["search_order"] == ["x-copper"] and x["raw"]["x_copper"] == {"reachable": True}
+    assert x["raw"]["live"] is None and "Copper answered" in x["text"]
     assert "absent" in x["raw"]["query_id_cache"]["state"]
-    assert [a["backend"] for a in out["meta"]["attempts"]] == ["ego-browser", "algolia",
+    assert out["items"][1]["raw"] == {"copper": "ok"}
+    assert [a["backend"] for a in out["meta"]["attempts"]] == ["copper", "algolia",
                                                                "yt-dlp", "itunes", "linkedin-public"]
     assert_no_secret_in_files(tmp_path, Path(environ["RSRC_X_ENV"]))
 
@@ -265,18 +270,53 @@ def test_live_x_unresolvable_post_fails_with_the_read_failure_code(rsrc, environ
 
 
 def test_missing_cookies_leave_x_ok_and_name_the_unavailable_backend(rsrc, tmp_path):
-    # x search defaults to FxTwitter (no login); only `--backend x-graphql` needs the cookies.
-    environ = {"RSRC_X_ENV": str(tmp_path / "absent"), "XDG_CACHE_HOME": str(tmp_path / "cache"),
-               "PATH": programs(tmp_path, "yt-dlp", "deno")}
-    code, out = rsrc([], environ=environ, runner=healthy_runner(),
-                     transport=FakeTransport((200, HN_FRONT_PAGE), (200, APPLE_APP), (200, LINKEDIN_POST)))
+    # Without Copper, x search defaults to FxTwitter (no login); only `--backend x-graphql` needs the cookies.
+    environ = {"RSRC_X_ENV": str(tmp_path / "absent"), "XDG_CACHE_HOME": str(tmp_path / "cache")}
+    runner = FakeRunner()
+    code, out = rsrc(["x"], environ=environ, runner=runner)
 
-    assert code == 0 and out["ok"] and out["error"] is None
-    assert out["meta"]["sources"] == {"x": "ok", "reddit": "ok", "hn": "ok",
-                                      "youtube": "ok", "appstore": "ok", "linkedin": "ok"}
+    assert code == 0 and out["ok"] and out["error"] is None and out["meta"]["sources"] == {"x": "ok"}
     x = out["items"][0]
     assert "x-graphql unavailable: missing AUTH_TOKEN, CT0" in x["text"]
+    assert "Copper is not running" in x["text"] and x["raw"]["x_copper"] == {"reachable": False}
     assert x["raw"]["file_exists"] is False and x["raw"]["x_graphql"] == "unavailable"
+    assert runner.copper.commands() == ["health"]
+
+
+def x_login_page(cookies=True, href="https://x.com/robots.txt"):
+    def evaluate(tab, source):
+        assert "document.cookie" in source and "fetch" not in source
+        return json.dumps({"href": href, "ct0": cookies, "twid": cookies})
+    return FakeCopper(evaluate=evaluate)
+
+
+def test_live_x_with_copper_reads_the_public_post_and_checks_the_copper_login(rsrc, environ):
+    transport, runner = FakeTransport((200, FX_STATUS)), FakeRunner(copper=x_login_page())
+    code, out = rsrc(["x", "--live-x"], environ=environ, runner=runner, transport=transport)
+    [item] = out["items"]
+    assert code == 0 and out["meta"]["sources"] == {"x": "ok"}
+    assert item["raw"]["search_order"] == ["x-copper"] and item["raw"]["live"]["copper_login"] == "signed_in"
+    assert transport.urls == ["https://api.fxtwitter.com/2/status/20"]
+    [tab] = runner.copper.tabs
+    assert tab.url == "https://x.com/robots.txt" and tab.closed
+    assert [(a["backend"], a["outcome"], a["requests"]) for a in out["meta"]["attempts"]] == [
+        ("fxtwitter", "ok", 1), ("x-copper", "ok", 1)]
+
+
+@pytest.mark.parametrize("fake, code_", [
+    (x_login_page(cookies=False), "auth_failed"),
+    (x_login_page(href="https://x.com/account/access"), "blocked"),
+    (FakeCopper(not_arrived=10_000), "timeout"),
+])
+def test_live_x_with_copper_fails_without_a_login(rsrc, environ, fake, code_):
+    runner = FakeRunner(copper=fake)
+    code, out = rsrc(["x", "--live-x"], environ=environ, runner=runner, transport=FakeTransport((200, FX_STATUS)))
+    assert code == 1 and out["meta"]["sources"] == {"x": code_} and fake.all_closed()
+
+
+def test_an_explicit_copper_order_without_copper_is_config(rsrc, environ):
+    code, out = rsrc(["x"], environ=environ | {"RSRC_X_SEARCH": "x-copper"})
+    assert code == 2 and out["error"] == {"code": "config", "message": "x: " + copper.NOT_RUNNING}
 
 
 def test_partial_cookie_file_never_echoes_the_value(rsrc, tmp_path):
@@ -327,37 +367,31 @@ def test_x_reports_its_default_paths_under_rsrc_names(rsrc, monkeypatch, tmp_pat
 
 # reddit
 
-@pytest.mark.parametrize("response, code_", [
-    (proc.Timeout("slow"), "timeout"),
-    (proc.Result(1, "", "Error: connect ECONNREFUSED\n"), "upstream_error"),
-    (ok("no marker\n"), "upstream_error"),
-])
-def test_reddit_probe_failures(rsrc, environ, response, code_):
-    code, out = rsrc(["reddit"], environ=environ, runner=FakeRunner(response))
-    assert out["error"]["code"] == code_ and out["meta"]["sources"] == {"reddit": code_}
-    assert code == (2 if code_ == "config" else 1)
-
-
-def reddit_page(**fields) -> proc.Result:
-    """What reddit_page.js prints for one loaded page."""
+def reddit_page(**fields) -> dict:
+    """What reddit_page.js returns for one loaded page."""
     page = {"loads": 1, "url": "https://www.reddit.com/search/", "title": "", "page_text": "",
             "search_page": True, "posts": [], "post": None, "comments": []}
-    return proc.Result(0, "", "RSRC_REDDIT " + json.dumps({**page, **fields}) + "\n")
+    return {**page, **fields}
 
 
-REDDIT_OK = proc.Result(0, "", "RSRC_REDDIT_OK 3\n")
+def reddit_copper(page) -> FakeCopper:
+    return FakeCopper(lambda tab, function, arg: page)
+
+
 REDDIT_POSTS = json.loads((Path(__file__).parent / "fixtures" / "reddit_search.json").read_text(encoding="utf-8"))["posts"]
 
 
-def test_live_reddit_loads_one_search_page_after_the_local_probe(rsrc, environ):
-    runner = FakeRunner(REDDIT_OK, reddit_page(posts=REDDIT_POSTS))
+def test_live_reddit_loads_one_search_page_after_asking_copper(rsrc, environ):
+    runner = FakeRunner(copper=reddit_copper(reddit_page(posts=REDDIT_POSTS)))
     code, out = rsrc(["reddit", "--live-reddit"], environ=environ, runner=runner)
     [item] = out["items"]
     assert code == 0 and out["meta"]["sources"] == {"reddit": "ok"} and out["input"]["live_reddit"] is True
-    assert len(runner.argvs) == 2 and "reddit.com/search/" in runner.argvs[1][3]
-    assert item["raw"] == {"ego_browser": "ok", "live": {"query": "python", "posts": 1}}
+    assert runner.copper.commands()[:2] == ["health", "open"] and runner.copper.all_closed()
+    [tab] = runner.copper.tabs
+    assert "reddit.com/search/" in tab.url and runner.argvs == []
+    assert item["raw"] == {"copper": "ok", "live": {"query": "python", "posts": 1}}
     assert "1 page load" in item["text"]
-    assert [(a["backend"], a["outcome"]) for a in out["meta"]["attempts"]] == [("ego-browser", "ok")] * 2
+    assert [(a["backend"], a["outcome"]) for a in out["meta"]["attempts"]] == [("copper", "ok")] * 2
 
 
 @pytest.mark.parametrize("page, code_", [
@@ -367,15 +401,18 @@ def test_live_reddit_loads_one_search_page_after_the_local_probe(rsrc, environ):
     (reddit_page(), "upstream_error"),                                     # a search page with no results
 ])
 def test_live_reddit_fails_like_a_search_would(rsrc, environ, page, code_):
-    code, out = rsrc(["reddit", "--live-reddit"], environ=environ, runner=FakeRunner(REDDIT_OK, page))
+    code, out = rsrc(["reddit", "--live-reddit"], environ=environ, runner=FakeRunner(copper=reddit_copper(page)))
     assert code == 1 and out["meta"]["sources"] == {"reddit": code_}
     assert out["meta"]["attempts"][-1]["outcome"] == code_
 
 
-def test_live_reddit_is_skipped_when_ego_does_not_answer(rsrc, environ):
-    runner = FakeRunner(proc.Timeout("slow"))
+@pytest.mark.parametrize("fake", [FakeCopper(health=False), FakeCopper(missing=True),
+                                  FakeCopper(health=proc.Timeout("slow"))])
+def test_live_reddit_needs_copper(rsrc, environ, fake):
+    runner = FakeRunner(copper=fake)
     code, out = rsrc(["reddit", "--live-reddit"], environ=environ, runner=runner)
-    assert out["meta"]["sources"] == {"reddit": "timeout"} and len(runner.argvs) == 1
+    assert code == 2 and out["meta"]["sources"] == {"reddit": "config"} and fake.commands() == ["health"]
+    assert "Reddit search requires Copper" in out["error"]["message"]
 
 
 # hn
@@ -425,7 +462,7 @@ def test_hn_probe_without_a_response_is_network_error(rsrc, environ):
 def test_every_channel_failing_reports_the_first_failure(rsrc, tmp_path, monkeypatch):
     monkeypatch.setattr(auth, "MODE_CHECKED", True)  # off on Windows, where chmod sets no group bits
     environ = {"RSRC_X_ENV": str(cookie_file(tmp_path, mode=0o644)), "XDG_CACHE_HOME": str(tmp_path / "cache")}
-    code, out = rsrc([], environ=environ, runner=FakeRunner(proc.Missing("ego-browser")),
+    code, out = rsrc([], environ=environ, runner=FakeRunner(copper=FakeCopper(missing=True)),
                      transport=FakeTransport(*((503, b""),) * 7))
     assert code == 2 and not out["ok"]
     assert out["error"]["code"] == "config" and out["error"]["message"].startswith("x: ")
@@ -436,7 +473,7 @@ def test_every_channel_failing_reports_the_first_failure(rsrc, tmp_path, monkeyp
 
 
 def test_every_checked_channel_failing_with_runtime_error_exits_1(rsrc, environ):
-    runner = FakeRunner(proc.Missing("ego-browser"))
+    runner = FakeRunner(copper=FakeCopper(missing=True))
     code, out = rsrc(["hn", "reddit"], environ=environ, runner=runner, transport=FakeTransport((503, b""), (503, b"")))
     assert code == 1 and out["error"]["code"] == "upstream_error" and out["error"]["message"].startswith("hn: ")
     assert out["meta"]["sources"] == {"hn": "upstream_error", "reddit": "upstream_error"}

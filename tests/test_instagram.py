@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pytest
 
-from rsrc import cli, proc
+from fake_copper import FakeCopper
+from rsrc import cli, copper, proc
 from rsrc.channels import check
 from rsrc.channels import instagram as ig
 
@@ -18,8 +19,16 @@ def cli_read(capsys):
     states = json.loads((FIX / "instagram_fastdl.json").read_text(encoding="utf-8"))
 
     def read(*, argv=None, answer=(200, PHOTO), state="photo", browser_error=None, download_error=None,
-             cleanup_error=False):
+             cleanup_error=False, copper_options=None):
         calls = []
+
+        def page(tab, function, arg):
+            assert tab.url == ig.FASTDL_PAGE
+            assert function.rstrip().endswith("return await lookup(INPUT);\n}")
+            calls.append(("fastdl", arg))
+            return states[state]
+
+        fake = FakeCopper(page, **(copper_options or {}))
 
         def transport(method, url, headers, body):
             assert (method, headers, body) == ("GET", {"User-Agent": "facebookexternalhit/1.1"}, None)
@@ -38,19 +47,18 @@ def cli_read(capsys):
                 path.write_bytes(b"media file")
                 mime = "Video/MP4" if path.suffix == ".mp4" else "Image/JPEG; x-test=1"
                 return proc.Result(0, f"200 {mime}", "")
-            assert argv[:3] == ["ego-browser", "nodejs", "-e"]
-            inputs = json.loads(argv[3].splitlines()[0].removeprefix("const INPUT = ").removesuffix(";"))
-            if "listTaskSpaces()" in argv[3]:
-                calls.append(("cleanup", inputs["space"]))
-                return proc.Result(int(cleanup_error), "", "")
-            calls.append(("fastdl", inputs))
-            if browser_error:
+            if argv[2:4] == ["call", "browser_close"]:
+                calls.append(("close", json.loads(argv[4])["tab"]))
+                if cleanup_error:
+                    return proc.Result(1, "", "")
+            elif browser_error and argv[2] == "--tab" and 'return "__gone"' in argv[-1]:
                 raise browser_error
-            return proc.Result(0, "", "unrelated output\nRSRC_INSTAGRAM " + json.dumps(states[state]) + "\n")
+            return fake(argv, timeout, **limits)
 
-        ctx = cli.Context(transport=transport, runner=runner)
+        ctx = cli.Context(transport=transport, runner=runner, sleep=lambda s: None)
+        read.fake = fake
         code = cli.main(argv or ["instagram", "read", PHOTO_URL], ctx)
-        return code, json.loads(capsys.readouterr().out), calls
+        return code, json.loads(capsys.readouterr().out), [c for c in calls if c[0] != "close"]
 
     return read
 
@@ -66,6 +74,7 @@ def test_post_permalink_and_caption(cli_read, supplied_path, requested_kind):
     assert calls[0] == ("metadata", f"https://www.instagram.com/{requested_kind}/{IDENTITY}/")
     assert calls[1][0] == "fastdl" and calls[1][1]["url"] == f"https://www.instagram.com/nasa/p/{IDENTITY}/"
     assert len(calls) == 2 and "tracking" not in json.dumps(out)
+    assert calls[1][1]["block_markers"] and read_fake(cli_read).all_closed()
     post, = out["items"]
     assert post["id"] == IDENTITY and post["url"] == calls[1][1]["url"]
     assert post["author"] == "nasa"
@@ -112,11 +121,19 @@ def test_failed_media_lookup(cli_read, state, expected):
     assert len(calls) == 2 and calls[-1][0] == "fastdl"
 
 
-def test_timed_out_browser_space_is_cleaned_up(cli_read):
+def test_timed_out_lookup_closes_its_tab(cli_read):
     code, out, calls = cli_read(browser_error=proc.Timeout("unsafe upstream detail"))
     assert code == 1 and out["error"]["code"] == "timeout" and out["items"] == []
     assert "unsafe upstream detail" not in json.dumps(out)
-    assert calls[2] == ("cleanup", calls[1][1]["space"])
+    assert read_fake(cli_read).all_closed()
+
+
+@pytest.mark.parametrize(("options", "expected", "message"), [
+    ({"missing": True}, "config", copper.MISSING), ({"not_arrived": 10_000}, "timeout", "in time")])
+def test_copper_setup_failures(cli_read, options, expected, message):
+    code, out, calls = cli_read(copper_options=options)
+    assert out["error"]["code"] == expected and message in out["error"]["message"] and out["items"] == []
+    assert [stage for stage, _ in calls] == ["metadata"] and read_fake(cli_read).all_closed()
 
 
 def test_download(cli_read, tmp_path):
@@ -177,5 +194,16 @@ def test_failed_batch_publish_preserves_existing_downloads(cli_read, tmp_path, m
 
 
 def test_interrupted_browser_propagates_cancellation_even_if_cleanup_fails(cli_read):
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(KeyboardInterrupt) as exc:
         cli_read(browser_error=KeyboardInterrupt(), cleanup_error=True)
+    assert any("Closing the Copper tab also failed" in note for note in exc.value.__notes__)
+
+
+def test_interrupted_browser_closes_its_tab(cli_read):
+    with pytest.raises(KeyboardInterrupt):
+        cli_read(browser_error=KeyboardInterrupt())
+    assert read_fake(cli_read).all_closed()
+
+
+def read_fake(cli_read):
+    return cli_read.fake

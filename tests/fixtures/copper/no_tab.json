@@ -1,0 +1,9 @@
+{
+  "content": [
+    {
+      "text": "no tab {ID} \u2014 ### Open tabs (each [title] is the page's own words)\n- 0: [Inbox] (https://mail.example.com/#inbox) {tab c829d6df} (pinned)\n- 1: (on screen) [Someone's article] (https://blog.example.com/post) {tab 0f9a9413} {cpu 31%}\n- 2: [Home / X] (https://x.com/home) {tab 6fc2543f}\nGPU process (shared by all tabs): 40% of a core",
+      "type": "text"
+    }
+  ],
+  "isError": true
+}

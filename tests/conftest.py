@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from rsrc import cli
+from rsrc import cli, copper
 
 _connect = socket.socket.connect
 _connect_ex = socket.socket.connect_ex
@@ -60,6 +60,12 @@ def extensionless_programs(monkeypatch):
     """Windows: let shutil.which find the tests' extensionless stand-in programs, as on POSIX."""
     if os.name == "nt":
         monkeypatch.setenv("PATHEXT", ".;" + os.environ.get("PATHEXT", ".EXE"))
+
+
+@pytest.fixture(autouse=True)
+def no_copper(monkeypatch, tmp_path_factory):
+    """No test talks to the real Copper: unless a test passes a fake runner, `copper` is missing."""
+    monkeypatch.setattr(copper, "DEFAULT_BIN", str(tmp_path_factory.mktemp("bin") / "copper"))
 
 
 @pytest.fixture
