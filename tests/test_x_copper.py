@@ -98,10 +98,10 @@ def test_one_request_cannot_open_the_tab():
     assert fake.argvs == []
 
 
-def test_concurrent_browser_searches_stop_before_opening_a_tab():
+def test_concurrent_browser_search_queues_then_times_out_before_opening_a_tab():
     fake = FakeCopper()
     with browser.Searcher(Client(min_interval=1, max_requests=2), ctx(fake)):
-        with pytest.raises(auth.CookieError, match="another X browser command"):
+        with pytest.raises(browser.BrowserError, match="another X browser command held the X session"):
             with browser.Searcher(Client(min_interval=1, max_requests=2), ctx(fake)):
                 pytest.fail("acquired a busy browser")
     assert fake.argvs == []

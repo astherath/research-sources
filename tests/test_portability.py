@@ -116,3 +116,36 @@ def test_browser_lock_refuses_a_second_holder(tmp_path):
         browser._lock(first)
         with pytest.raises((BlockingIOError, PermissionError)):
             browser._lock(second)
+
+
+def _searcher(tmp_path, monkeypatch, sleep):
+    from types import SimpleNamespace
+    monkeypatch.setenv("HOME", str(tmp_path))
+    ctx = SimpleNamespace(environ={"XDG_CACHE_HOME": str(tmp_path)}, sleep=sleep, runner=None)
+    return browser.Searcher(None, ctx)
+
+
+def test_second_browser_x_command_waits_its_turn(tmp_path, monkeypatch):
+    (tmp_path / ".cache/rsrc").mkdir(parents=True)
+    holder = (tmp_path / ".cache/rsrc/x-copper.lock").open("a")
+    browser._lock(holder)
+    pauses = []
+
+    def sleep(seconds):
+        pauses.append(seconds)
+        if len(pauses) == 3:
+            holder.close()  # the first command finishes
+
+    searcher = _searcher(tmp_path, monkeypatch, sleep)
+    with searcher:
+        assert len(pauses) == 3
+
+
+def test_browser_x_command_gives_up_after_the_lock_wait(tmp_path, monkeypatch):
+    (tmp_path / ".cache/rsrc").mkdir(parents=True)
+    with (tmp_path / ".cache/rsrc/x-copper.lock").open("a") as holder:
+        browser._lock(holder)
+        searcher = _searcher(tmp_path, monkeypatch, lambda seconds: None)
+        with pytest.raises(browser.BrowserError) as caught:
+            searcher.__enter__()
+        assert caught.value.code == "timeout"

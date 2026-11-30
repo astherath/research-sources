@@ -13,7 +13,7 @@ rsrc x search "Claude Code" --limit 5
 rsrc x timeline OpenAI --limit 3
 ```
 
-Each command opens one background Copper tab on `https://x.com/robots.txt`, a light page on X's own origin, runs X's web GraphQL requests from it, and closes the tab. The page supplies the CSRF header and Copper sends the session cookie, which never leaves the browser. The tab you are looking at is never read, moved or closed. One browser X command runs at a time. For one page, search counts two requests (the page load and the search) and timeline counts three.
+Each command opens one background Copper tab on `https://x.com/robots.txt`, a light page on X's own origin, runs X's web GraphQL requests from it, and closes the tab. The page supplies the CSRF header and Copper sends the session cookie, which never leaves the browser. The tab you are looking at is never read, moved or closed. One browser X command runs at a time: a second one waits its turn (up to two minutes). For one page, search counts two requests (the page load and the search) and timeline counts three.
 
 If X shows a challenge or asks for verification, the command stops with `blocked`. Open x.com in Copper, complete the check yourself, then rerun. `rsrc check x --live-x` loads the same page once and confirms Copper has an X login, without calling X's API.
 

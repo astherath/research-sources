@@ -48,7 +48,7 @@ Read `backend`, `meta.attempts` and `meta.notes` to see what answered or failed.
 
 If `x search` or `x timeline` stops at its request cap, the CLI puts a `warning` before `items` and prints it on stderr. Report that the results are partial and give the returned post count, even if `ok` is true. Zero posts on a capped run does not establish that none matched. A limit is a maximum, not a count of all matches.
 
-- With no search order set, `x search` and `x timeline` use `x-copper` when Copper is running: the X account signed in to Copper, from a background tab rsrc opens and closes. No cookie export. It needs at least two requests (three for a timeline) and runs one browser X command at a time. `RSRC_X_SEARCH=x-copper` or `--backend x-copper` selects it explicitly; select it alone.
+- With no search order set, `x search` and `x timeline` use `x-copper` when Copper is running: the X account signed in to Copper, from a background tab rsrc opens and closes. No cookie export. It needs at least two requests (three for a timeline) and runs one browser X command at a time (a second one queues behind it, so parallel calls are safe but serial). `RSRC_X_SEARCH=x-copper` or `--backend x-copper` selects it explicitly; select it alone.
 - Without Copper, a configured cookie pair selects `x-graphql`. With neither, search uses public `fxtwitter`. A partial pair is `config`.
 - `RSRC_X_SEARCH` can also order FxTwitter and x-graphql. Only upstream and network errors permit fallback, within the shared request cap.
 - This build has no `x-browser`, `x-chrome` or `rsrc x connect`; naming them is an error.

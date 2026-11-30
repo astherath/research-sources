@@ -6,6 +6,7 @@ header and Copper sends the session cookie, which never leaves the browser. The 
 when the command ends. One browser X command runs at a time.
 """
 import json
+import time
 from pathlib import Path
 
 from rsrc import copper
@@ -18,6 +19,8 @@ HERE = Path(__file__).parent
 ORIGIN_PAGE = "https://x.com/robots.txt"
 PAGE_TIMEOUT = 25  # each page function's requests time out after 10 s
 TIMELINE_TIMEOUT = 70
+LOCK_WAIT = 120  # seconds a command waits its turn behind another browser X command
+LOCK_POLL = 0.25
 MESSAGES = {
     "auth_failed": "Copper has no usable X login. Open x.com in Copper and sign in.",
     "blocked": "X blocked the request in Copper. Stop here.",
@@ -68,11 +71,20 @@ class Searcher(search.Searcher):
         lock_path = Path.home() / ".cache/rsrc/x-copper.lock"
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         self.lock = lock_path.open("a")
-        try:
-            _lock(self.lock)
-        except (BlockingIOError, PermissionError):  # fcntl, msvcrt
-            self.lock.close()
-            raise CookieError("another X browser command is still running; wait for it to finish") from None
+        # Browser X commands run one at a time: a second one queues behind the first.
+        sleep = getattr(self.ctx, "sleep", None) or time.sleep
+        waited = 0.0
+        while True:
+            try:
+                _lock(self.lock)
+                break
+            except (BlockingIOError, PermissionError):  # fcntl, msvcrt
+                if waited >= LOCK_WAIT:
+                    self.lock.close()
+                    raise BrowserError("timeout", f"another X browser command held the X session for over "
+                                                  f"{LOCK_WAIT} s; rerun when it finishes") from None
+                sleep(LOCK_POLL)
+                waited += LOCK_POLL
         return self
 
     def __exit__(self, typ, value, tb):
